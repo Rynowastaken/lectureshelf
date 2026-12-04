@@ -74,6 +74,7 @@ fun GlassIconButton(
     tier: GlassTier = GlassTier.Chrome,
     visualSize: Dp = 44.dp,
     iconSize: Dp = 20.dp,
+    iconTint: Color = MaterialTheme.colorScheme.onSurface,
     badgeTone: StatusTone? = null
 ) {
     val scheme = MaterialTheme.colorScheme
@@ -123,7 +124,7 @@ fun GlassIconButton(
                         imageVector = icon,
                         contentDescription = null,
                         modifier = Modifier.size(iconSize),
-                        tint = scheme.onSurface
+                        tint = iconTint
                     )
                 }
             }

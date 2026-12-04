@@ -1,0 +1,170 @@
+package com.ryno.classrecorder.core
+
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.media.MediaMuxer
+import java.io.File
+import java.io.IOException
+import java.nio.ByteBuffer
+
+/**
+ * Losslessly concatenates multiple `.m4a` (AAC/MPEG-4) recordings into a single `.m4a`
+ * using Android's [MediaExtractor] and [MediaMuxer], and merges their notes/tags.
+ */
+object RecordingMerger {
+
+    fun defaultOrder(records: List<RecordingRecord>): List<RecordingRecord> =
+        records.sortedBy { it.startedAt }
+
+    fun mergeNotes(records: List<RecordingRecord>): String =
+        records.mapNotNull { it.notes.trim().takeIf(String::isNotEmpty) }
+            .joinToString("\n\n")
+
+    fun mergeTags(records: List<RecordingRecord>): List<String> =
+        records.flatMap { it.tags }
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+
+    fun mergeM4aFiles(inputs: List<File>, outputFile: File): Long {
+        require(inputs.size >= 2) { "Select at least two recordings to combine" }
+        for (file in inputs) {
+            if (!file.exists() || file.length() <= 0L) {
+                throw IOException("Missing audio file: ${file.name}")
+            }
+        }
+
+        outputFile.parentFile?.mkdirs()
+        val tmpFile = File(outputFile.parentFile, "${outputFile.name}.merge.tmp")
+        if (tmpFile.exists()) tmpFile.delete()
+
+        var muxer: MediaMuxer? = null
+        var muxerStarted = false
+
+        try {
+            val firstSpec = openAudioTrack(inputs[0])
+            var bufferSize = firstSpec.maxInputSize.coerceIn(64 * 1024, 1024 * 1024)
+            var buffer = ByteBuffer.allocateDirect(bufferSize)
+            val bufferInfo = MediaCodec.BufferInfo()
+            val frameDurationUs = (1024L * 1_000_000L) / firstSpec.sampleRate.coerceAtLeast(8_000)
+
+            muxer = MediaMuxer(tmpFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            val outTrackIndex = muxer.addTrack(firstSpec.format)
+            muxer.start()
+            muxerStarted = true
+
+            var hasWrittenSample = false
+            var lastWrittenPtsUs = 0L
+
+            inputs.forEachIndexed { index, input ->
+                val spec = if (index == 0) firstSpec else openAudioTrack(input)
+                try {
+                    if (index > 0) {
+                        if (spec.mime != firstSpec.mime ||
+                            spec.sampleRate != firstSpec.sampleRate ||
+                            spec.channelCount != firstSpec.channelCount
+                        ) {
+                            throw IllegalArgumentException(
+                                "Selected recordings use different audio formats (${firstSpec.sampleRate}Hz vs ${spec.sampleRate}Hz) and cannot be combined."
+                            )
+                        }
+                        if (spec.maxInputSize > bufferSize) {
+                            bufferSize = spec.maxInputSize.coerceAtMost(2 * 1024 * 1024)
+                            buffer = ByteBuffer.allocateDirect(bufferSize)
+                        }
+                    }
+
+                    val basePtsUs = if (hasWrittenSample) lastWrittenPtsUs + frameDurationUs else 0L
+                    while (true) {
+                        buffer.clear()
+                        val sampleSize = spec.extractor.readSampleData(buffer, 0)
+                        if (sampleSize < 0) break
+
+                        val rawPts = spec.extractor.sampleTime.coerceAtLeast(0L)
+                        var pts = basePtsUs + rawPts
+                        if (hasWrittenSample && pts <= lastWrittenPtsUs) {
+                            pts = lastWrittenPtsUs + frameDurationUs
+                        }
+
+                        bufferInfo.set(0, sampleSize, pts, spec.extractor.sampleFlags)
+                        muxer.writeSampleData(outTrackIndex, buffer, bufferInfo)
+                        lastWrittenPtsUs = pts
+                        hasWrittenSample = true
+                        spec.extractor.advance()
+                    }
+                } finally {
+                    runCatching { spec.extractor.release() }
+                }
+            }
+
+            if (!hasWrittenSample) {
+                throw IOException("Selected recordings contain no audio samples")
+            }
+
+            muxer.stop()
+            muxerStarted = false
+            muxer.release()
+            muxer = null
+
+            if (outputFile.exists()) outputFile.delete()
+            if (!tmpFile.renameTo(outputFile)) {
+                tmpFile.copyTo(outputFile, overwrite = true)
+                tmpFile.delete()
+            }
+
+            return ((lastWrittenPtsUs + frameDurationUs) / 1000L).coerceAtLeast(1L)
+        } catch (t: Throwable) {
+            if (muxerStarted) {
+                runCatching { muxer?.stop() }
+            }
+            runCatching { muxer?.release() }
+            runCatching { tmpFile.delete() }
+            throw t
+        }
+    }
+
+    private data class AudioTrackSpec(
+        val extractor: MediaExtractor,
+        val format: MediaFormat,
+        val mime: String,
+        val sampleRate: Int,
+        val channelCount: Int,
+        val maxInputSize: Int
+    )
+
+    private fun openAudioTrack(file: File): AudioTrackSpec {
+        val extractor = MediaExtractor()
+        try {
+            extractor.setDataSource(file.absolutePath)
+            for (i in 0 until extractor.trackCount) {
+                val format = extractor.getTrackFormat(i)
+                val mime = format.getString(MediaFormat.KEY_MIME).orEmpty()
+                if (mime.startsWith("audio/")) {
+                    extractor.selectTrack(i)
+                    val sampleRate = if (format.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                        format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                    } else 44_100
+                    val channelCount = if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                        format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                    } else 1
+                    val maxInputSize = if (format.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
+                        format.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE)
+                    } else 256 * 1024
+                    return AudioTrackSpec(
+                        extractor = extractor,
+                        format = format,
+                        mime = mime,
+                        sampleRate = sampleRate,
+                        channelCount = channelCount,
+                        maxInputSize = maxInputSize
+                    )
+                }
+            }
+            throw IOException("No audio track found in ${file.name}")
+        } catch (t: Throwable) {
+            runCatching { extractor.release() }
+            throw t
+        }
+    }
+}

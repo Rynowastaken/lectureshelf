@@ -2,11 +2,18 @@ package com.ryno.classrecorder
 
 import android.Manifest
 import android.app.Activity
+import android.animation.AnimatorSet
+import android.animation.ObjectAnimator
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
+import android.view.View
+import android.view.animation.DecelerateInterpolator
 import androidx.activity.ComponentActivity
+import androidx.core.animation.doOnEnd
+import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -97,7 +104,9 @@ private val ROOT_TABS = listOf(
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
+        val splashScreen = installSplashScreen()
         super.onCreate(savedInstanceState)
+        installSplashExitAnimation(splashScreen)
         enableEdgeToEdge()
         setContent {
             val vm: MainViewModel = viewModel()
@@ -107,6 +116,31 @@ class MainActivity : ComponentActivity() {
                 accentId = ui.accentId
             ) {
                 ClassRecorderApp(vm = vm)
+            }
+        }
+    }
+
+    private fun installSplashExitAnimation(splashScreen: androidx.core.splashscreen.SplashScreen) {
+        val animScale = runCatching {
+            Settings.Global.getFloat(contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f)
+        }.getOrDefault(1f)
+        if (animScale <= 0f) return
+
+        splashScreen.setOnExitAnimationListener { splashProvider ->
+            val root = splashProvider.view
+            val icon = runCatching { splashProvider.iconView }.getOrNull()
+            val fadeOut = ObjectAnimator.ofFloat(root, View.ALPHA, 1f, 0f)
+            val animators = mutableListOf<android.animation.Animator>(fadeOut)
+            if (icon != null) {
+                animators += ObjectAnimator.ofFloat(icon, View.SCALE_X, 1f, 1.08f)
+                animators += ObjectAnimator.ofFloat(icon, View.SCALE_Y, 1f, 1.08f)
+            }
+            AnimatorSet().apply {
+                playTogether(animators)
+                duration = 260L
+                interpolator = DecelerateInterpolator()
+                doOnEnd { splashProvider.remove() }
+                start()
             }
         }
     }
@@ -291,6 +325,7 @@ fun ClassRecorderApp(vm: MainViewModel = viewModel()) {
                             isActiveTab = pagerState.currentPage == 2 && !overlayOpen && !isRecording,
                             onToggleMcp = vm::toggleMcpServer,
                             onDeleteRecording = vm::deleteRecording,
+                            onCombineRecordings = vm::combineRecordings,
                             onPrepareExport = vm::prepareExport,
                             onExportToUri = vm::exportRecordings,
                             onShowMessage = vm::showMessage,

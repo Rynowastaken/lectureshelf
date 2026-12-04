@@ -64,6 +64,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ryno.classrecorder.core.ExportProgress
+import com.ryno.classrecorder.core.RecordingMerger
 import com.ryno.classrecorder.core.RecordingRecord
 import com.ryno.classrecorder.ui.ExportFormat
 import com.ryno.classrecorder.ui.ExportTarget
@@ -82,6 +83,7 @@ import com.ryno.classrecorder.ui.components.GlassSurface
 import com.ryno.classrecorder.ui.components.ListCardDivider
 import com.ryno.classrecorder.ui.components.ListPageCard
 import com.ryno.classrecorder.ui.components.ListPageRow
+import com.ryno.classrecorder.ui.components.SettingsSwitchTile
 import com.ryno.classrecorder.ui.components.LocalBackdropLayer
 import com.ryno.classrecorder.ui.components.QuietTagPill
 import com.ryno.classrecorder.ui.components.SearchCapsule
@@ -109,6 +111,7 @@ fun LibraryScreen(
     isActiveTab: Boolean = true,
     onToggleMcp: () -> Unit,
     onDeleteRecording: (String) -> Unit,
+    onCombineRecordings: (List<RecordingRecord>, Boolean, () -> Unit) -> Unit = { _, _, _ -> },
     onPrepareExport: (ExportTarget, ExportFormat) -> Unit = { _, _ -> },
     onExportToUri: (Uri, () -> Unit) -> Unit = { _, _ -> },
     onShowMessage: (String) -> Unit = {},
@@ -127,12 +130,13 @@ fun LibraryScreen(
     var mediaPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
 
     var showExportSheet by remember { mutableStateOf(false) }
+    var showCombineSheet by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
 
     var selectionMode by remember { mutableStateOf(false) }
     var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     val exportProgress = ui.exportProgress
-    val isExporting = exportProgress != null
+    val isExporting = exportProgress != null || ui.isCombining
 
     fun stopInlinePlayer() {
         runCatching {
@@ -480,6 +484,8 @@ fun LibraryScreen(
                 SelectionDock(
                     selectedCount = selectedIds.size,
                     exportProgress = exportProgress,
+                    isCombining = ui.isCombining,
+                    onCombineSelected = { showCombineSheet = true },
                     onExportSelected = {
                         val ids = selectedIds
                         val matched = ui.recordings.filter { ids.contains(it.id) }
@@ -526,6 +532,31 @@ fun LibraryScreen(
             },
             onDismiss = { showExportSheet = false }
         )
+    }
+
+    if (showCombineSheet) {
+        val selectedRecords = remember(selectedIds, ui.recordings) {
+            RecordingMerger.defaultOrder(ui.recordings.filter { selectedIds.contains(it.id) })
+        }
+        if (selectedRecords.size >= 2) {
+            CombineRecordingsSheet(
+                initialOrder = selectedRecords,
+                isCombining = ui.isCombining,
+                onCombine = { ordered, deleteOriginals ->
+                    stopInlinePlayer()
+                    onCombineRecordings(ordered, deleteOriginals) {
+                        showCombineSheet = false
+                        selectionMode = false
+                        selectedIds = emptySet()
+                    }
+                },
+                onDismiss = {
+                    if (!ui.isCombining) showCombineSheet = false
+                }
+            )
+        } else {
+            showCombineSheet = false
+        }
     }
 
     if (showDeleteConfirm) {
@@ -741,14 +772,19 @@ private fun RecordingLibraryRow(
 private fun SelectionDock(
     selectedCount: Int,
     exportProgress: ExportProgress?,
+    isCombining: Boolean,
+    onCombineSelected: () -> Unit,
     onExportSelected: () -> Unit,
     onDeleteSelected: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val dsh = ClassRecorderTheme.dshColors
     val isExporting = exportProgress != null
+    val isBusy = isExporting || isCombining
     val isSingle = selectedCount == 1
+    val canCombine = selectedCount >= 2
     val exportLabel = when {
-        exportProgress == null -> if (isSingle) "Export (.m4a)" else "Export (.zip)"
+        exportProgress == null -> if (isSingle) "Export (.m4a)" else if (canCombine) "Export" else "Export (.zip)"
         exportProgress.totalFiles > 1 ->
             "Exporting ${exportProgress.completedFiles}/${exportProgress.totalFiles}…"
         else -> "Exporting…"
@@ -762,22 +798,119 @@ private fun SelectionDock(
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            DshSecondaryButton(
-                label = exportLabel,
-                icon = if (isSingle) DshIcons.Save else DshIcons.FolderZip,
-                enabled = !isExporting,
-                onClick = onExportSelected,
-                modifier = Modifier.weight(1f)
-            )
+            if (canCombine) {
+                DshPrimaryButton(
+                    label = if (isCombining) "Combining…" else "Combine ($selectedCount)",
+                    icon = DshIcons.CallMerge,
+                    enabled = !isBusy,
+                    onClick = onCombineSelected,
+                    modifier = Modifier.weight(1.25f)
+                )
+                DshSecondaryButton(
+                    label = exportLabel,
+                    icon = DshIcons.FolderZip,
+                    enabled = !isBusy,
+                    onClick = onExportSelected,
+                    modifier = Modifier.weight(0.95f)
+                )
+                GlassIconButton(
+                    icon = DshIcons.DeleteOutline,
+                    contentDescription = "Delete $selectedCount selected",
+                    iconTint = dsh.danger,
+                    onClick = { if (!isBusy) onDeleteSelected() },
+                    tier = GlassTier.Pill
+                )
+            } else {
+                DshSecondaryButton(
+                    label = exportLabel,
+                    icon = DshIcons.Save,
+                    enabled = !isBusy,
+                    onClick = onExportSelected,
+                    modifier = Modifier.weight(1f)
+                )
+                DshPrimaryButton(
+                    label = "Delete ($selectedCount)",
+                    icon = DshIcons.DeleteOutline,
+                    danger = true,
+                    enabled = !isBusy,
+                    onClick = onDeleteSelected,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CombineRecordingsSheet(
+    initialOrder: List<RecordingRecord>,
+    isCombining: Boolean,
+    onCombine: (List<RecordingRecord>, Boolean) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var ordered by remember(initialOrder) { mutableStateOf(initialOrder) }
+    var deleteOriginals by remember { mutableStateOf(false) }
+    val totalDurationMs = remember(ordered) { ordered.sumOf { it.durationMs.coerceAtLeast(0L) } }
+
+    AppSheet(
+        onDismiss = onDismiss,
+        title = "Combine recordings"
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 520.dp)
+                .verticalScroll(rememberScrollState())
+        ) {
+            SheetGroup(title = "Order · ${UiFormatters.formatDuration(totalDurationMs)} total") {
+                ordered.forEachIndexed { idx, rec ->
+                    if (idx > 0) ListCardDivider(startIndent = 16.dp)
+                    val course = rec.courseName.ifBlank { "Uncategorized" }
+                    ListPageRow(
+                        title = "${idx + 1}. $course",
+                        subtitle = UiFormatters.formatTimestamp(rec.startedAt),
+                        meta = UiFormatters.formatDuration(rec.durationMs),
+                        showChevron = false
+                    )
+                }
+            }
+
+            if (ordered.size == 2) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = AppSpace.sheetGutter, vertical = 4.dp)
+                ) {
+                    DshSecondaryButton(
+                        label = "Swap order",
+                        icon = DshIcons.RestartAlt,
+                        enabled = !isCombining,
+                        onClick = { ordered = ordered.reversed() },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
+
+            SheetGroup {
+                SettingsSwitchTile(
+                    title = "Delete originals after combining",
+                    checked = deleteOriginals,
+                    onCheckedChange = { next -> if (!isCombining) deleteOriginals = next }
+                )
+            }
+
+            Spacer(Modifier.height(6.dp))
+
             DshPrimaryButton(
-                label = "Delete ($selectedCount)",
-                icon = DshIcons.DeleteOutline,
-                danger = true,
-                enabled = !isExporting,
-                onClick = onDeleteSelected,
-                modifier = Modifier.weight(1f)
+                label = if (isCombining) "Combining…" else "Combine (${ordered.size})",
+                icon = DshIcons.CallMerge,
+                enabled = !isCombining && ordered.size >= 2,
+                onClick = { onCombine(ordered, deleteOriginals) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = AppSpace.sheetGutter)
             )
         }
     }

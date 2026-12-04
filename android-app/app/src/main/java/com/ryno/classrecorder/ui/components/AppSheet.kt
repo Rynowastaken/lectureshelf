@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
@@ -70,15 +71,19 @@ fun AppSheet(
         contentColor = MaterialTheme.colorScheme.onSurface,
         scrimColor = surfaces.scrim,
         tonalElevation = 0.dp,
-        dragHandle = null
+        dragHandle = null,
+        contentWindowInsets = { WindowInsets(0) }
     ) {
         val view = LocalView.current
         var windowBlurReady by remember { mutableStateOf(false) }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && surfaces.blurEnabled && !reduced && sheetStyle.blurs) {
-            val blurPx = with(density) { sheetStyle.blurSigma.dp.toPx().roundToInt() }
-            SideEffect {
-                val dialogWindow = (view.parent as? DialogWindowProvider)?.window
+        SideEffect {
+            val dialogWindow = (view.parent as? DialogWindowProvider)?.window
+            if (dialogWindow != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                dialogWindow.isNavigationBarContrastEnforced = false
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && surfaces.blurEnabled && !reduced && sheetStyle.blurs) {
+                val blurPx = with(density) { sheetStyle.blurSigma.dp.toPx().roundToInt() }
                 val wm = view.context.getSystemService(WindowManager::class.java)
                 val crossBlurSupported = wm?.isCrossWindowBlurEnabled == true
                 if (dialogWindow != null && crossBlurSupported) {

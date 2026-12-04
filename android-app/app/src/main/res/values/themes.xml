@@ -1,3 +1,10 @@
 <resources>
     <style name="Theme.ClassRecorder" parent="android:Theme.Material.Light.NoActionBar" />
+
+    <style name="Theme.ClassRecorder.Starting" parent="Theme.SplashScreen">
+        <item name="windowSplashScreenBackground">#EEF2F8</item>
+        <item name="windowSplashScreenIconBackgroundColor">#232730</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/ic_launcher_foreground</item>
+        <item name="postSplashScreenTheme">@style/Theme.ClassRecorder</item>
+    </style>
 </resources>

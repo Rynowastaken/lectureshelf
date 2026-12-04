@@ -20,6 +20,7 @@ import com.ryno.classrecorder.core.McpStatus
 import com.ryno.classrecorder.core.PromotionGrant
 import com.ryno.classrecorder.core.RecordingExporter
 import com.ryno.classrecorder.core.RecordingFailsafe
+import com.ryno.classrecorder.core.RecordingMerger
 import com.ryno.classrecorder.core.RecordingRecord
 import com.ryno.classrecorder.core.RustCore
 import com.ryno.classrecorder.core.UnifiedSchedule
@@ -72,6 +73,7 @@ data class MainUiState(
     val themeMode: DshThemeMode = DshThemeMode.SYSTEM,
     val accentId: String = "mist",
     val isSyncing: Boolean = false,
+    val isCombining: Boolean = false,
     val exportProgress: ExportProgress? = null,
     val updateState: AppUpdateState = AppUpdateState(),
     val statusMessage: String? = null
@@ -448,6 +450,77 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             RustCore.deleteRecording(id)
             refreshAll()
+        }
+    }
+
+    fun combineRecordings(
+        orderedRecords: List<RecordingRecord>,
+        deleteOriginals: Boolean,
+        onSuccess: () -> Unit = {}
+    ) {
+        if (orderedRecords.size < 2 || _ui.value.isCombining) return
+        _ui.update { it.copy(isCombining = true, statusMessage = null) }
+        viewModelScope.launch(Dispatchers.IO) {
+            val ctx = getApplication<Application>()
+            var preparedId: String? = null
+            try {
+                AppRecordingBridge.ensureCoreInitialized(ctx)
+                val primary = orderedRecords.firstOrNull {
+                    it.courseName.isNotBlank() && it.courseName != "Uncategorized"
+                } ?: orderedRecords.first()
+
+                val overrideJson = JSONObject().apply {
+                    put("courseName", primary.courseName)
+                    put("teacher", primary.teacher)
+                    put("room", primary.room)
+                    put("slot", primary.slot)
+                }.toString()
+
+                val prepObj = JSONObject(RustCore.prepareRecording(overrideJson))
+                if (!prepObj.optBoolean("ok", false)) {
+                    throw IOException(prepObj.optString("error", "Failed to prepare combined recording"))
+                }
+                val destRec = JsonModels.parseRecording(prepObj.getJSONObject("data"))
+                preparedId = destRec.id
+
+                val mergedDurationMs = RecordingMerger.mergeM4aFiles(
+                    inputs = orderedRecords.map { File(it.filePath) },
+                    outputFile = File(destRec.filePath)
+                )
+
+                RecordingFailsafe.completeWithRetry(ctx, destRec.id, mergedDurationMs)
+
+                val mergedNotes = RecordingMerger.mergeNotes(orderedRecords)
+                val mergedTags = RecordingMerger.mergeTags(orderedRecords)
+                if (mergedNotes.isNotBlank() || mergedTags.isNotEmpty()) {
+                    RustCore.updateRecordingNotes(destRec.id, mergedNotes, JSONArray(mergedTags).toString())
+                }
+
+                if (deleteOriginals) {
+                    orderedRecords.forEach { rec ->
+                        if (rec.id != destRec.id) {
+                            RustCore.deleteRecording(rec.id)
+                        }
+                    }
+                }
+
+                refreshAll()
+                _ui.update {
+                    it.copy(
+                        isCombining = false,
+                        statusMessage = "Combined ${orderedRecords.size} recordings"
+                    )
+                }
+                withContext(Dispatchers.Main) { onSuccess() }
+            } catch (e: Throwable) {
+                preparedId?.let { runCatching { RustCore.deleteRecording(it) } }
+                _ui.update {
+                    it.copy(
+                        isCombining = false,
+                        statusMessage = e.message ?: "Failed to combine recordings"
+                    )
+                }
+            }
         }
     }
 
