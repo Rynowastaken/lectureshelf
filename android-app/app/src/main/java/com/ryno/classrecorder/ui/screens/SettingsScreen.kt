@@ -156,8 +156,6 @@ internal fun SettingsScreen(
     onCheckUpdates: () -> Unit = {},
     onInstallUpdate: ((Intent) -> Unit) -> Unit = {},
     onShowMessage: (String) -> Unit,
-    onSetMcpAllowLan: (Boolean) -> Unit = {},
-    onRotateMcpToken: () -> Unit = {},
     onOpenPortalSignIn: (PortalScheduleEndpoint) -> Unit = {}
 ) {
     val context = LocalContext.current
@@ -181,11 +179,7 @@ internal fun SettingsScreen(
     }
 
     val activeAccent = resolveAppAccent(ui.accentId)
-    val activeMcpUrl = if (ui.mcpAllowLan) {
-        "http://${ui.lanIp}:${ui.mcpStatus.port}/mcp"
-    } else {
-        "http://127.0.0.1:${ui.mcpStatus.port}/mcp"
-    }
+    val activeMcpUrl = "http://${ui.lanIp}:${ui.mcpStatus.port}/mcp"
     val sampleCourse = ui.schedule?.slots
         ?.flatMap { it.days }
         ?.firstOrNull { it != null && it.name.isNotBlank() }
@@ -260,7 +254,6 @@ internal fun SettingsScreen(
             ) {
                 // 1. MCP Server Hub Card
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    val mcpBindMode = if (ui.mcpAllowLan) "LAN (0.0.0.0)" else "Localhost only (127.0.0.1)"
                     OverviewCard(
                         leading = {
                             OverviewGlyph(
@@ -270,7 +263,7 @@ internal fun SettingsScreen(
                         },
                         title = "On-device MCP server",
                         subtitle = if (ui.mcpStatus.running) {
-                            "Listening on port ${ui.mcpStatus.port} · $mcpBindMode"
+                            "Listening on 0.0.0.0:${ui.mcpStatus.port}"
                         } else {
                             "Stopped · Toggle to expose agent tools"
                         },
@@ -309,11 +302,7 @@ internal fun SettingsScreen(
                         McpEndpointsBlock(
                             lanIp = ui.lanIp,
                             port = ui.mcpStatus.port,
-                            onCopied = onShowMessage,
-                            authToken = ui.mcpAuthToken,
-                            allowLan = ui.mcpAllowLan,
-                            onSetAllowLan = onSetMcpAllowLan,
-                            onRotateToken = onRotateMcpToken
+                            onCopied = onShowMessage
                         )
                     }
                 }

@@ -335,8 +335,6 @@ fun ClassRecorderApp(vm: MainViewModel = viewModel()) {
                                 }
                             },
                             onToggleMcp = vm::toggleMcpServer,
-                            onSetMcpAllowLan = vm::setMcpAllowLan,
-                            onRotateMcpToken = vm::rotateMcpToken,
                             onShowMessage = vm::showMessage,
                             topContentInset = topReserved,
                             onScrolledUnderChange = { pageScrollVeils[0] = it }
@@ -483,8 +481,6 @@ fun ClassRecorderApp(vm: MainViewModel = viewModel()) {
                     onCheckUpdates = { vm.checkForUpdates(manual = true) },
                     onInstallUpdate = vm::downloadAndInstallUpdate,
                     onShowMessage = vm::showMessage,
-                    onSetMcpAllowLan = vm::setMcpAllowLan,
-                    onRotateMcpToken = vm::rotateMcpToken,
                     onOpenPortalSignIn = { endpoint -> openPortalSync(endpoint.url) }
                 )
             }

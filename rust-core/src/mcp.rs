@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Path, Request, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -27,9 +27,8 @@ use crate::schedule::{
 };
 use crate::storage::{RecordingRecord, Storage};
 
-const MIN_AUTH_TOKEN_LEN: usize = 16;
-const MAX_REQUEST_BODY_BYTES: usize = 256 * 1024;
-const MAX_CONCURRENT_SSE: usize = 4;
+const MAX_REQUEST_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CONCURRENT_SSE: usize = 16;
 const FILE_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
 pub trait RecordingController: Send + Sync {
@@ -40,9 +39,7 @@ pub trait RecordingController: Send + Sync {
 pub struct McpState {
     pub storage: Arc<Storage>,
     pub controller: Arc<dyn RecordingController>,
-    pub auth_token: String,
     pub port: u16,
-    pub allow_lan: bool,
     pub request_log: Mutex<Vec<String>>,
     sse_semaphore: Arc<Semaphore>,
     shutdown_rx: watch::Receiver<bool>,
@@ -68,28 +65,13 @@ pub struct McpServerHandle {
 impl McpServerHandle {
     pub async fn start(
         port: u16,
-        auth_token: Option<String>,
-        allow_lan: bool,
         storage: Arc<Storage>,
         controller: Arc<dyn RecordingController>,
     ) -> Result<(Self, Arc<McpState>), String> {
-        let token = auth_token
-            .map(|s| s.trim().to_string())
-            .filter(|s| s.len() >= MIN_AUTH_TOKEN_LEN)
-            .ok_or_else(|| {
-                format!(
-                    "MCP auth token is required and must be at least {MIN_AUTH_TOKEN_LEN} characters"
-                )
-            })?;
-
-        let addr = if allow_lan {
-            SocketAddr::from(([0, 0, 0, 0], port))
-        } else {
-            SocketAddr::from(([127, 0, 0, 1], port))
-        };
+        let addr = SocketAddr::from(([0, 0, 0, 0], port));
         let listener = tokio::net::TcpListener::bind(addr)
             .await
-            .map_err(|e| format!("Failed to bind MCP server on port {port}: {e}"))?;
+            .map_err(|e| format!("Failed to bind MCP server on 0.0.0.0:{port}: {e}"))?;
         let actual_port = listener
             .local_addr()
             .map(|a| a.port())
@@ -99,9 +81,7 @@ impl McpServerHandle {
         let state = Arc::new(McpState {
             storage,
             controller,
-            auth_token: token,
             port: actual_port,
-            allow_lan,
             request_log: Mutex::new(Vec::new()),
             sse_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_SSE)),
             shutdown_rx: shutdown_rx.clone(),
@@ -161,14 +141,48 @@ pub fn build_router(state: Arc<McpState>) -> Router {
         .route("/mcp", post(mcp_post_handler).get(mcp_sse_handler))
         .route("/files/:id", get(file_download_handler))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            validate_origin_and_host,
-        ))
+        .layer(middleware::from_fn(validate_origin_and_host))
         .with_state(state)
 }
 
-fn is_allowed_host(host: &str, expected_port: u16, allow_lan: bool) -> bool {
+fn is_valid_hostname_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn is_allowed_lan_hostname(hostname: &str) -> bool {
+    let lower = hostname.trim_end_matches('.').to_ascii_lowercase();
+    if lower.is_empty() || lower.len() > 253 {
+        return false;
+    }
+    let labels: Vec<&str> = lower.split('.').collect();
+    if !labels.iter().all(|l| is_valid_hostname_label(l)) {
+        return false;
+    }
+    // Single-label LAN hostnames (e.g. "pixel", "localhost")
+    if labels.len() == 1 {
+        return true;
+    }
+    // Common mDNS, local network, router, and private mesh suffixes
+    const LOCAL_SUFFIXES: &[&str] = &[
+        ".local",
+        ".lan",
+        ".home",
+        ".home.arpa",
+        ".localdomain",
+        ".internal",
+        ".ts.net",
+        ".box",
+    ];
+    LOCAL_SUFFIXES.iter().any(|suffix| lower.ends_with(suffix))
+}
+
+fn is_allowed_host(host: &str) -> bool {
     if host.is_empty() {
         return false;
     }
@@ -176,54 +190,35 @@ fn is_allowed_host(host: &str, expected_port: u16, allow_lan: bool) -> bool {
         let Some((ipv6_str, after)) = rest.split_once(']') else {
             return false;
         };
-        let port = if after.is_empty() {
-            None
-        } else if let Some(port_str) = after.strip_prefix(':') {
-            let Ok(p) = port_str.parse::<u16>() else {
+        if !after.is_empty() {
+            let Some(port_str) = after.strip_prefix(':') else {
                 return false;
             };
-            Some(p)
-        } else {
-            return false;
-        };
-        let Ok(ip) = ipv6_str.parse::<Ipv6Addr>() else {
-            return false;
-        };
-        if ip.is_loopback() {
-            return port.is_none() || port == Some(expected_port);
-        }
-        return allow_lan && port == Some(expected_port);
-    }
-
-    let (hostname, port) = match host.split_once(':') {
-        Some((h, p_str)) => {
-            if p_str.contains(':') {
+            if port_str.parse::<u16>().is_err() {
                 return false;
             }
-            let Ok(p) = p_str.parse::<u16>() else {
-                return false;
-            };
-            (h, Some(p))
         }
-        None => (host, None),
+        return ipv6_str.parse::<Ipv6Addr>().is_ok();
+    }
+
+    let hostname = match host.split_once(':') {
+        Some((h, p_str)) => {
+            if p_str.contains(':') || p_str.parse::<u16>().is_err() {
+                return false;
+            }
+            h
+        }
+        None => host,
     };
 
-    if hostname.eq_ignore_ascii_case("localhost") || hostname == "127.0.0.1" {
-        return port.is_none() || port == Some(expected_port);
+    if hostname.parse::<Ipv4Addr>().is_ok() {
+        return true;
     }
 
-    if allow_lan && hostname.parse::<Ipv4Addr>().is_ok() {
-        return port == Some(expected_port);
-    }
-
-    false
+    is_allowed_lan_hostname(hostname)
 }
 
-async fn validate_origin_and_host(
-    State(state): State<Arc<McpState>>,
-    req: Request,
-    next: Next,
-) -> Response {
+async fn validate_origin_and_host(req: Request, next: Next) -> Response {
     if req.headers().contains_key(header::ORIGIN) {
         return (
             StatusCode::FORBIDDEN,
@@ -240,7 +235,7 @@ async fn validate_origin_and_host(
             )
                 .into_response();
         };
-        if !is_allowed_host(host_str.trim(), state.port, state.allow_lan) {
+        if !is_allowed_host(host_str.trim()) {
             return (
                 StatusCode::FORBIDDEN,
                 Json(json!({"error": "Forbidden: Host header not allowed"})),
@@ -252,56 +247,13 @@ async fn validate_origin_and_host(
     next.run(req).await
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    let max_len = a.len().max(b.len());
-    let mut diff: u8 = if a.len() == b.len() { 0 } else { 1 };
-    for i in 0..max_len {
-        let x = a.get(i).copied().unwrap_or(0);
-        let y = b.get(i).copied().unwrap_or(0);
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
-fn check_auth(headers: &HeaderMap, expected: &str) -> Result<(), Response> {
-    if expected.len() < MIN_AUTH_TOKEN_LEN {
-        return Err((
-            StatusCode::UNAUTHORIZED,
-            Json(json!({"error": "Unauthorized"})),
-        )
-            .into_response());
-    }
-    let provided = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| {
-            let trimmed = v.trim();
-            let prefix = trimmed.get(..7)?;
-            if prefix.eq_ignore_ascii_case("bearer ") {
-                Some(trimmed[7..].trim())
-            } else {
-                None
-            }
-        });
-    match provided {
-        Some(tok) if constant_time_eq(tok.as_bytes(), expected.as_bytes()) => Ok(()),
-        _ => Err((
-            StatusCode::UNAUTHORIZED,
-            Json(json!({"error": "Unauthorized: invalid or missing Bearer token"})),
-        )
-            .into_response()),
-    }
-}
-
 async fn health_handler() -> Json<Value> {
     Json(json!({ "status": "ok" }))
 }
 
 async fn mcp_sse_handler(
-    headers: HeaderMap,
     State(state): State<Arc<McpState>>,
 ) -> Result<Sse<ReceiverStream<Result<Event, Infallible>>>, Response> {
-    check_auth(&headers, &state.auth_token)?;
     let permit = state
         .sse_semaphore
         .clone()
@@ -387,11 +339,9 @@ fn sanitize_download_id(id: &str) -> String {
 }
 
 async fn file_download_handler(
-    headers: HeaderMap,
     Path(id): Path<String>,
     State(state): State<Arc<McpState>>,
 ) -> Result<Response, Response> {
-    check_auth(&headers, &state.auth_token)?;
 
     let storage = state.storage.clone();
     let rec_id = id.clone();
@@ -511,11 +461,9 @@ fn sanitize_log_method(method: &str) -> String {
 }
 
 async fn mcp_post_handler(
-    headers: HeaderMap,
     State(state): State<Arc<McpState>>,
     body: Bytes,
 ) -> Result<Response, Response> {
-    check_auth(&headers, &state.auth_token)?;
 
     let req: JsonRpcRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
@@ -904,8 +852,6 @@ mod tests {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
-    const TEST_TOKEN: &str = "0123456789abcdef0123456789abcdef";
-
     struct MockController {
         storage: Arc<Storage>,
     }
@@ -940,7 +886,7 @@ mod tests {
         }
     }
 
-    fn test_state(auth_token: &str, allow_lan: bool) -> Arc<McpState> {
+    fn test_state() -> Arc<McpState> {
         let storage = Arc::new(Storage::open_in_memory().unwrap());
         storage
             .save_schedule(&UnifiedSchedule {
@@ -961,23 +907,21 @@ mod tests {
         Arc::new(McpState {
             storage,
             controller,
-            auth_token: auth_token.to_string(),
             port: 8765,
-            allow_lan,
             request_log: Mutex::new(Vec::new()),
             sse_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_SSE)),
             shutdown_rx: rx,
         })
     }
 
-    async fn post_mcp(app: &Router, body: Value, token: Option<&str>) -> (StatusCode, Value) {
+    async fn post_mcp(app: &Router, host: &str, body: Value, auth_header: Option<&str>) -> (StatusCode, Value) {
         let mut builder = Request::builder()
             .method("POST")
             .uri("/mcp")
-            .header("host", "127.0.0.1:8765")
+            .header("host", host)
             .header("content-type", "application/json");
-        if let Some(t) = token {
-            builder = builder.header("authorization", format!("Bearer {t}"));
+        if let Some(auth) = auth_header {
+            builder = builder.header("authorization", auth);
         }
         let req = builder
             .body(Body::from(serde_json::to_vec(&body).unwrap()))
@@ -991,11 +935,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_mcp_initialize_and_tools_list() {
-        let app = build_router(test_state(TEST_TOKEN, false));
+        let app = build_router(test_state());
         let (status, resp) = post_mcp(
             &app,
+            "192.168.1.42:8765",
             json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
-            Some(TEST_TOKEN),
+            None,
         )
         .await;
         assert_eq!(status, StatusCode::OK);
@@ -1003,8 +948,9 @@ mod tests {
 
         let (status, tools) = post_mcp(
             &app,
+            "192.168.1.42:8765",
             json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
-            Some(TEST_TOKEN),
+            None,
         )
         .await;
         assert_eq!(status, StatusCode::OK);
@@ -1013,19 +959,21 @@ mod tests {
 
     #[tokio::test]
     async fn test_mcp_schedule_and_recordings_tools() {
-        let app = build_router(test_state(TEST_TOKEN, false));
+        let app = build_router(test_state());
         let (_, start) = post_mcp(
             &app,
+            "192.168.1.42:8765",
             json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"start_recording","arguments":{"course_name":"Demo Course"}}}),
-            Some(TEST_TOKEN),
+            None,
         )
         .await;
         assert_eq!(start["result"]["isError"], false);
 
         let (_, notes) = post_mcp(
             &app,
+            "192.168.1.42:8765",
             json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"update_recording_notes","arguments":{"id":"mock-1","notes":"Agent summary","tags":["ai"]}}}),
-            Some(TEST_TOKEN),
+            None,
         )
         .await;
         assert_eq!(
@@ -1035,8 +983,9 @@ mod tests {
 
         let (_, stop) = post_mcp(
             &app,
+            "192.168.1.42:8765",
             json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"stop_recording","arguments":{}}}),
-            Some(TEST_TOKEN),
+            None,
         )
         .await;
         assert_eq!(
@@ -1046,36 +995,59 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_mcp_bearer_auth_and_origin_host_checks() {
-        let app = build_router(test_state(TEST_TOKEN, false));
-        let (unauth, _) = post_mcp(
+    async fn test_mcp_open_access_and_origin_host_checks() {
+        let app = build_router(test_state());
+
+        // Succeeds with no Authorization header on LAN IP
+        let (no_auth, _) = post_mcp(
             &app,
+            "192.168.1.42:8765",
             json!({"jsonrpc":"2.0","id":1,"method":"ping"}),
             None,
         )
         .await;
-        assert_eq!(unauth, StatusCode::UNAUTHORIZED);
+        assert_eq!(no_auth, StatusCode::OK);
 
-        let (ok, _) = post_mcp(
+        // Succeeds even if a client sends a stale/old Authorization header
+        let (stale_auth, _) = post_mcp(
             &app,
-            json!({"jsonrpc":"2.0","id":1,"method":"ping"}),
-            Some(TEST_TOKEN),
+            "192.168.1.42:8765",
+            json!({"jsonrpc":"2.0","id":2,"method":"ping"}),
+            Some("Bearer stale-legacy-value"),
         )
         .await;
-        assert_eq!(ok, StatusCode::OK);
+        assert_eq!(stale_auth, StatusCode::OK);
+
+        // Succeeds via LAN hostnames and remapped loopback port (e.g. adb forward)
+        for host in [
+            "phone.local:8765",
+            "pixel:8765",
+            "phone.tailnet.ts.net:8765",
+            "127.0.0.1:9999",
+            "192.168.1.42",
+        ] {
+            let (status, _) = post_mcp(
+                &app,
+                host,
+                json!({"jsonrpc":"2.0","id":3,"method":"ping"}),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "expected host {host} to be allowed");
+        }
 
         // Reject browser Origin header
         let origin_req = Request::builder()
             .method("GET")
             .uri("/health")
-            .header("host", "127.0.0.1:8765")
+            .header("host", "192.168.1.42:8765")
             .header("origin", "https://evil.example")
             .body(Body::empty())
             .unwrap();
         let origin_resp = app.clone().oneshot(origin_req).await.unwrap();
         assert_eq!(origin_resp.status(), StatusCode::FORBIDDEN);
 
-        // Reject arbitrary Host header (DNS rebinding)
+        // Reject arbitrary external Host header (DNS rebinding)
         let host_req = Request::builder()
             .method("GET")
             .uri("/health")
@@ -1088,14 +1060,13 @@ mod tests {
 
     #[tokio::test]
     async fn test_mcp_jsonrpc_validation_and_notifications() {
-        let app = build_router(test_state(TEST_TOKEN, false));
+        let app = build_router(test_state());
 
         // Invalid JSON -> -32700
         let bad_json_req = Request::builder()
             .method("POST")
             .uri("/mcp")
-            .header("host", "127.0.0.1:8765")
-            .header("authorization", format!("bearer {TEST_TOKEN}"))
+            .header("host", "192.168.1.42:8765")
             .body(Body::from("{not-json"))
             .unwrap();
         let resp = app.clone().oneshot(bad_json_req).await.unwrap();
@@ -1105,30 +1076,33 @@ mod tests {
         assert_eq!(parsed["error"]["code"], -32700);
 
         // Missing jsonrpc -> -32600
-        let (status, resp) = post_mcp(&app, json!({"id":1,"method":"ping"}), Some(TEST_TOKEN)).await;
+        let (status, resp) =
+            post_mcp(&app, "192.168.1.42:8765", json!({"id":1,"method":"ping"}), None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(resp["error"]["code"], -32600);
 
         // Notification (no id) -> 202 Accepted
         let (status, _) = post_mcp(
             &app,
+            "192.168.1.42:8765",
             json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
-            Some(TEST_TOKEN),
+            None,
         )
         .await;
         assert_eq!(status, StatusCode::ACCEPTED);
     }
 
     #[tokio::test]
-    async fn test_start_rejects_short_token() {
+    async fn test_start_binds_without_auth() {
         let storage = Arc::new(Storage::open_in_memory().unwrap());
         let controller = Arc::new(MockController {
             storage: storage.clone(),
         });
-        assert!(
-            McpServerHandle::start(0, Some("short".to_string()), false, storage, controller)
-                .await
-                .is_err()
-        );
+        let (mut handle, state) = McpServerHandle::start(0, storage, controller)
+            .await
+            .expect("MCP server should start on 0.0.0.0 without auth");
+        assert!(handle.port > 0);
+        assert_eq!(state.port, handle.port);
+        handle.stop_async().await;
     }
 }

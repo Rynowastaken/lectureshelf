@@ -134,8 +134,6 @@ fun RecordScreen(
     onSelectCourseOverride: (CourseSlot?) -> Unit,
     onOpenSchedule: () -> Unit = {},
     onToggleMcp: () -> Unit = {},
-    onSetMcpAllowLan: (Boolean) -> Unit = {},
-    onRotateMcpToken: () -> Unit = {},
     onShowMessage: (String) -> Unit = {},
     topContentInset: Dp = 0.dp,
     onScrolledUnderChange: (Float) -> Unit = {}
@@ -371,7 +369,6 @@ fun RecordScreen(
             }
 
             item(key = "course_overview") {
-                val mcpHost = if (ui.mcpAllowLan) ui.lanIp else "127.0.0.1"
                 OverviewCard(
                     leading = {
                         OverviewGlyph(
@@ -405,7 +402,7 @@ fun RecordScreen(
                         OverviewFooterRow(
                             tone = if (ui.mcpStatus.running) StatusTone.Ok else StatusTone.Idle,
                             text = if (ui.mcpStatus.running) {
-                                "MCP · http://$mcpHost:${ui.mcpStatus.port}/mcp"
+                                "MCP · http://${ui.lanIp}:${ui.mcpStatus.port}/mcp"
                             } else {
                                 "MCP · Server stopped"
                             }
@@ -570,11 +567,7 @@ fun RecordScreen(
             ui = ui,
             onDismiss = { showLocalMcpSheet = false },
             onToggleMcp = onToggleMcp,
-            onCopied = onShowMessage,
-            authToken = ui.mcpAuthToken,
-            allowLan = ui.mcpAllowLan,
-            onSetAllowLan = onSetMcpAllowLan,
-            onRotateToken = onRotateMcpToken
+            onCopied = onShowMessage
         )
     }
 

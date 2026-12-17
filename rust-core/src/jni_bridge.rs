@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use chrono::Local;
 use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
-use jni::sys::{jboolean, jint, jlong, jstring};
+use jni::sys::{jint, jlong, jstring};
 use jni::{JNIEnv, JavaVM};
 use serde_json::{json, Value};
 
@@ -507,15 +507,12 @@ pub extern "system" fn Java_com_ryno_classrecorder_core_RustCore_startMcpServer(
     mut env: JNIEnv,
     _class: JClass,
     port: jint,
-    auth_token: JString,
-    allow_lan: jboolean,
 ) -> jstring {
     jni_guard_string(move || {
-        with_core(&mut env, |ctx, env| {
+        with_core(&mut env, |ctx, _| {
             let Some(valid_port) = u16::try_from(port).ok().filter(|&p| p > 0) else {
                 return err_json("Invalid MCP port: must be between 1 and 65535");
             };
-            let token = jstr(env, auth_token);
             let existing = {
                 let mut guard = ctx.mcp_handle.lock().unwrap_or_else(|e| e.into_inner());
                 guard.take()
@@ -527,8 +524,6 @@ pub extern "system" fn Java_com_ryno_classrecorder_core_RustCore_startMcpServer(
             let controller = Arc::new(JniRecordingController);
             match ctx.runtime.block_on(McpServerHandle::start(
                 valid_port,
-                Some(token),
-                allow_lan != 0,
                 ctx.storage.clone(),
                 controller,
             )) {

@@ -25,7 +25,7 @@ object RustCore {
     external fun listRecordings(courseFilter: String): String
     external fun updateRecordingNotes(id: String, notes: String, tagsJson: String): String
     external fun deleteRecording(id: String): String
-    external fun startMcpServer(port: Int, authToken: String, allowLan: Boolean): String
+    external fun startMcpServer(port: Int): String
     external fun stopMcpServer(): String
     external fun getMcpStatus(): String
     external fun setFilenameTemplate(template: String): String

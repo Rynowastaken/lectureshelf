@@ -46,8 +46,6 @@ import java.io.IOException
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.net.URI
-import java.security.SecureRandom
-import java.util.Base64
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -78,8 +76,6 @@ data class MainUiState(
     val selectedCourseOverride: CourseSlot? = null,
     val recordings: List<RecordingRecord> = emptyList(),
     val mcpStatus: McpStatus = McpStatus(false, AppDefaults.MCP_PORT, emptyList()),
-    val mcpAuthToken: String = "",
-    val mcpAllowLan: Boolean = false,
     val lanIp: String = "127.0.0.1",
     val scheduleSourceInput: String = AppDefaults.SCHEDULE_URL,
     val filenameTemplate: String = AppDefaults.FILENAME_TEMPLATE,
@@ -124,10 +120,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     @Volatile
     private var pendingExportFormat: ExportFormat = ExportFormat.ZIP
 
-    private val mcpPreferences by lazy {
-        getApplication<Application>().getSharedPreferences("mcp_preferences", Context.MODE_PRIVATE)
-    }
-
     private val schedulePreferences by lazy {
         getApplication<Application>().getSharedPreferences("schedule_preferences", Context.MODE_PRIVATE)
     }
@@ -157,9 +149,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         viewModelScope.launch(Dispatchers.IO) {
-            val token = loadOrCreateMcpToken()
-            val allowLan = mcpPreferences.getBoolean(PREF_MCP_ALLOW_LAN, false)
-            _ui.update { it.copy(mcpAuthToken = token, mcpAllowLan = allowLan) }
+            // Safely clean up any legacy MCP auth/bind preferences from prior builds
+            runCatching {
+                val legacyPrefs = ctx.getSharedPreferences("mcp_preferences", Context.MODE_PRIVATE)
+                if (legacyPrefs.all.isNotEmpty()) {
+                    legacyPrefs.edit().clear().apply()
+                }
+            }
+            // Restore original pre-audit behavior: auto-start MCP server on 0.0.0.0:8765
+            runCatching { RustCore.startMcpServer(AppDefaults.MCP_PORT) }
 
             val activeId = RecordingService.state.value.activeRecording?.id
             val recovered = RecordingFailsafe.recoverOrphanedRecordings(ctx, activeId)
@@ -173,20 +171,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun parseCoreJson(raw: String): JSONObject? = runCatching { JSONObject(raw) }.getOrNull()
-
-    private fun generateMcpToken(): String {
-        val bytes = ByteArray(32)
-        SecureRandom().nextBytes(bytes)
-        return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
-    }
-
-    private fun loadOrCreateMcpToken(): String {
-        val existing = mcpPreferences.getString(PREF_MCP_AUTH_TOKEN, null)?.trim()
-        if (!existing.isNullOrEmpty()) return existing
-        val generated = generateMcpToken()
-        mcpPreferences.edit().putString(PREF_MCP_AUTH_TOKEN, generated).apply()
-        return generated
-    }
 
     private fun buildMicSnapshot(context: Context): MicUiSnapshot {
         val selection = MicrophonePreferences.load(context)
@@ -749,59 +733,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun setMcpAllowLan(allow: Boolean) {
-        viewModelScope.launch(Dispatchers.IO) {
-            mcpPreferences.edit().putBoolean(PREF_MCP_ALLOW_LAN, allow).apply()
-            _ui.update { it.copy(mcpAllowLan = allow) }
-            if (_ui.value.mcpStatus.running) {
-                restartMcpServerLocked(
-                    port = _ui.value.mcpStatus.port,
-                    token = _ui.value.mcpAuthToken.ifBlank { loadOrCreateMcpToken() },
-                    allowLan = allow
-                )
-            }
-        }
-    }
-
-    fun rotateMcpToken() {
-        viewModelScope.launch(Dispatchers.IO) {
-            val newToken = generateMcpToken()
-            mcpPreferences.edit().putString(PREF_MCP_AUTH_TOKEN, newToken).apply()
-            _ui.update {
-                it.copy(
-                    mcpAuthToken = newToken,
-                    statusMessage = "MCP token rotated"
-                )
-            }
-            if (_ui.value.mcpStatus.running) {
-                restartMcpServerLocked(
-                    port = _ui.value.mcpStatus.port,
-                    token = newToken,
-                    allowLan = _ui.value.mcpAllowLan
-                )
-            }
-        }
-    }
-
-    private suspend fun restartMcpServerLocked(port: Int, token: String, allowLan: Boolean) {
-        if (!mcpToggleBusy.compareAndSet(false, true)) return
-        try {
-            RustCore.stopMcpServer()
-            val res = parseCoreJson(RustCore.startMcpServer(port, token, allowLan))
-            if (res?.optBoolean("ok") != true) {
-                _ui.update {
-                    it.copy(statusMessage = res?.optString("error")?.ifBlank { null } ?: "MCP failed")
-                }
-            }
-            val ip = detectLanIp()
-            _ui.update { it.copy(lanIp = ip) }
-            refreshForegroundTick()
-        } finally {
-            mcpToggleBusy.set(false)
-        }
-    }
-
-    fun toggleMcpServer(port: Int = AppDefaults.MCP_PORT, authToken: String = "") {
+    fun toggleMcpServer(port: Int = AppDefaults.MCP_PORT) {
         if (!mcpToggleBusy.compareAndSet(false, true)) return
         viewModelScope.launch(Dispatchers.IO) {
             try {
@@ -813,14 +745,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
                 } else {
-                    val effectiveToken = authToken.trim().ifBlank {
-                        _ui.value.mcpAuthToken.ifBlank { loadOrCreateMcpToken() }
-                    }
-                    val allowLan = _ui.value.mcpAllowLan
-                    if (authToken.isBlank() && _ui.value.mcpAuthToken != effectiveToken) {
-                        _ui.update { it.copy(mcpAuthToken = effectiveToken) }
-                    }
-                    val res = parseCoreJson(RustCore.startMcpServer(port, effectiveToken, allowLan))
+                    val res = parseCoreJson(RustCore.startMcpServer(port))
                     if (res?.optBoolean("ok") != true) {
                         _ui.update {
                             it.copy(statusMessage = res?.optString("error")?.ifBlank { null } ?: "MCP failed")
@@ -1036,8 +961,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     companion object {
-        private const val PREF_MCP_AUTH_TOKEN = "auth_token"
-        private const val PREF_MCP_ALLOW_LAN = "allow_lan"
         private const val MAX_FILENAME_TEMPLATE_LENGTH = 120
         private val SHARE_CODE_REGEX = Regex("^[A-Za-z0-9_-]{4,32}$")
     }
