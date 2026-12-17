@@ -17,6 +17,7 @@ import com.ryno.classrecorder.core.ExportResult
 import com.ryno.classrecorder.core.InstallLaunchResult
 import com.ryno.classrecorder.core.JsonModels
 import com.ryno.classrecorder.core.McpStatus
+import com.ryno.classrecorder.core.MicrophonePreferences
 import com.ryno.classrecorder.core.PromotionGrant
 import com.ryno.classrecorder.core.RecordingExporter
 import com.ryno.classrecorder.core.RecordingFailsafe
@@ -25,6 +26,11 @@ import com.ryno.classrecorder.core.RecordingRecord
 import com.ryno.classrecorder.core.RustCore
 import com.ryno.classrecorder.core.UnifiedSchedule
 import com.ryno.classrecorder.core.UpdateCheckResult
+import com.ryno.classrecorder.core.audio.AudioInputDevice
+import com.ryno.classrecorder.core.audio.AudioInputMatcher
+import com.ryno.classrecorder.core.audio.AudioInputSelection
+import com.ryno.classrecorder.core.audio.MicUiSnapshot
+import com.ryno.classrecorder.service.AndroidAudioInputMonitor
 import com.ryno.classrecorder.service.RecordingService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -72,6 +78,7 @@ data class MainUiState(
     val dateFormat: String = AppDefaults.DATE_FORMAT,
     val themeMode: DshThemeMode = DshThemeMode.SYSTEM,
     val accentId: String = "mist",
+    val micState: MicUiSnapshot = MicUiSnapshot(),
     val isSyncing: Boolean = false,
     val isCombining: Boolean = false,
     val exportProgress: ExportProgress? = null,
@@ -85,9 +92,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         run {
             val (savedMode, savedAccent) = AppearancePreferences.load(application)
             val currentVersion = AppUpdater.currentVersionName(application)
+            val initialMic = buildMicSnapshot(application)
             MainUiState(
                 themeMode = savedMode,
                 accentId = savedAccent,
+                micState = initialMic,
                 updateState = AppUpdateState(currentVersion = currentVersion)
             )
         }
@@ -116,6 +125,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             RecordingService.finishedEvents.collect {
                 refreshAll()
+                refreshAudioInputs()
+            }
+        }
+
+        viewModelScope.launch {
+            RecordingService.recorderEvents.collect { msg ->
+                _ui.update { it.copy(statusMessage = msg) }
             }
         }
 
@@ -130,6 +146,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             refreshAll()
         }
         checkForUpdates(manual = false)
+    }
+
+    private fun buildMicSnapshot(context: Context): MicUiSnapshot {
+        val selection = MicrophonePreferences.load(context)
+        val devices = AndroidAudioInputMonitor.queryInputDevices(context)
+        val hasBtPerm = AndroidAudioInputMonitor.hasBluetoothConnectPermission(context)
+        val activeState = AudioInputMatcher.resolveIdleState(selection, devices, hasBtPerm)
+        return MicUiSnapshot(
+            selection = selection,
+            availableDevices = devices,
+            activeState = activeState,
+            hasBluetoothConnectPermission = hasBtPerm
+        )
+    }
+
+    fun refreshAudioInputs() {
+        val nextMic = buildMicSnapshot(getApplication())
+        _ui.update { prev ->
+            if (prev.micState == nextMic) prev else prev.copy(micState = nextMic)
+        }
+    }
+
+    fun selectAutoMicrophone() {
+        val ctx = getApplication<Application>()
+        MicrophonePreferences.save(ctx, AudioInputSelection.Auto)
+        refreshAudioInputs()
+    }
+
+    fun selectMicrophone(device: AudioInputDevice) {
+        val ctx = getApplication<Application>()
+        MicrophonePreferences.save(ctx, AudioInputSelection.Specific(device.descriptor))
+        refreshAudioInputs()
     }
 
     fun refreshAll() {
@@ -312,6 +360,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startRecording() {
+        val app = getApplication<Application>()
+        if (!AndroidAudioInputMonitor.hasRecordAudioPermission(app)) {
+            showMessage("Microphone permission required before recording")
+            return
+        }
         val course = _ui.value.selectedCourseOverride
         val json = if (course != null) {
             JSONObject().apply {
@@ -320,10 +373,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 put("room", course.room)
             }.toString()
         } else "{}"
-        RecordingService.start(getApplication(), json)
+        RecordingService.start(app, json)
     }
 
     fun startRecordingForCourse(course: CourseSlot, slot: String = "") {
+        val app = getApplication<Application>()
+        if (!AndroidAudioInputMonitor.hasRecordAudioPermission(app)) {
+            showMessage("Microphone permission required before recording")
+            return
+        }
         val json = JSONObject().apply {
             put("courseName", course.name)
             put("teacher", course.teacher)
@@ -331,7 +389,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             put("slot", slot)
         }.toString()
         _ui.update { it.copy(selectedCourseOverride = course) }
-        RecordingService.start(getApplication(), json)
+        RecordingService.start(app, json)
     }
 
     fun stopRecording() {

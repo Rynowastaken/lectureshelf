@@ -70,6 +70,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.ryno.classrecorder.core.AppDefaults
+import com.ryno.classrecorder.core.audio.ActiveMicState
+import com.ryno.classrecorder.core.audio.AudioInputDevice
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -93,6 +95,7 @@ import com.ryno.classrecorder.ui.components.OverviewFooterRow
 import com.ryno.classrecorder.ui.components.OverviewGlyph
 import com.ryno.classrecorder.ui.components.SettingsIcon
 import com.ryno.classrecorder.ui.components.SettingsSwitchTile
+import com.ryno.classrecorder.ui.components.StatusDot
 import com.ryno.classrecorder.ui.components.dshSwitchColors
 import com.ryno.classrecorder.ui.theme.AppAccent
 import com.ryno.classrecorder.ui.theme.AppShape
@@ -128,7 +131,14 @@ private val PLACEHOLDER_TOKENS = listOf(
 @Composable
 fun SettingsScreen(
     ui: MainUiState,
+    isRecording: Boolean = false,
+    hasMicPermission: Boolean = true,
     onDismiss: () -> Unit,
+    onRequestMicPermission: () -> Unit = {},
+    onRequestBluetoothPermission: () -> Unit = {},
+    onSelectAutoMicrophone: () -> Unit = {},
+    onSelectMicrophone: (AudioInputDevice) -> Unit = {},
+    onRefreshAudioInputs: () -> Unit = {},
     onSelectThemeMode: (DshThemeMode) -> Unit,
     onSelectAccentId: (String) -> Unit,
     onSaveFilenameTemplate: (String, String) -> Unit,
@@ -144,6 +154,7 @@ fun SettingsScreen(
     val reduced = ClassRecorderTheme.reducedMotion
 
     var showMcpEndpoints by rememberSaveable { mutableStateOf(false) }
+    var showMicPicker by rememberSaveable { mutableStateOf(false) }
     var scheduleUrl by rememberSaveable(ui.scheduleSourceInput) { mutableStateOf(ui.scheduleSourceInput) }
     var templateInput by rememberSaveable(ui.filenameTemplate) { mutableStateOf(ui.filenameTemplate) }
     var dateFormatInput by rememberSaveable(ui.dateFormat) { mutableStateOf(ui.dateFormat) }
@@ -261,6 +272,59 @@ fun SettingsScreen(
                             onCopied = onShowMessage
                         )
                     }
+                }
+
+                // 1b. Recording / Microphone Section
+                val mic = ui.micState
+                val isMicFallback = mic.activeState is ActiveMicState.FallbackToDefault
+                val isMicDegraded = !hasMicPermission || isMicFallback
+                val micSubtitle = when {
+                    !hasMicPermission -> "Permission required · Grant microphone access"
+                    mic.activeState is ActiveMicState.FallbackToDefault -> {
+                        val fb = mic.activeState
+                        "${fb.savedName} unavailable · Using ${fb.activeLabel}"
+                    }
+                    mic.activeState is ActiveMicState.PreferredActive -> {
+                        val dev = mic.activeState.device
+                        "${dev.displayName} · ${dev.detailLabel}"
+                    }
+                    mic.activeState is ActiveMicState.SystemDefault -> {
+                        val predicted = mic.activeState.predictedDevice?.displayName
+                        if (!predicted.isNullOrBlank()) "Default · $predicted" else "Default · Automatic"
+                    }
+                    else -> "Default · Automatic"
+                }
+
+                ListPageCard(
+                    title = "Recording",
+                    footer = if (isRecording) {
+                        "Recording in progress. Changes apply to the next recording."
+                    } else {
+                        "Applies to new lecture recordings. Falls back to default if a saved mic disconnects."
+                    }
+                ) {
+                    ListPageRow(
+                        title = "Microphone",
+                        subtitle = micSubtitle,
+                        leading = {
+                            SettingsIcon(
+                                icon = if (isMicDegraded) DshIcons.MicOff else DshIcons.Mic,
+                                tintSlot = if (isMicFallback) 4 else 7,
+                                danger = !hasMicPermission
+                            )
+                        },
+                        trailing = if (isMicDegraded) {
+                            { StatusDot(tone = StatusTone.Warn, size = 7.dp) }
+                        } else null,
+                        showChevron = true,
+                        onClick = {
+                            if (hasMicPermission) {
+                                showMicPicker = true
+                            } else {
+                                onRequestMicPermission()
+                            }
+                        }
+                    )
                 }
 
                 // 2. Appearance Section
@@ -575,6 +639,19 @@ fun SettingsScreen(
                 }
             }
         }
+    }
+
+    if (showMicPicker) {
+        MicrophonePickerSheet(
+            state = ui.micState,
+            isRecording = isRecording,
+            hasMicPermission = hasMicPermission,
+            onSelectAuto = onSelectAutoMicrophone,
+            onSelectDevice = onSelectMicrophone,
+            onRequestBluetoothPermission = onRequestBluetoothPermission,
+            onRefreshDevices = onRefreshAudioInputs,
+            onDismiss = { showMicPicker = false }
+        )
     }
 }
 

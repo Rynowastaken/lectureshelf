@@ -60,6 +60,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ryno.classrecorder.core.CourseSlot
 import com.ryno.classrecorder.core.RecordingRecord
+import com.ryno.classrecorder.core.audio.AudioInputDevice
+import com.ryno.classrecorder.core.audio.MicUiSnapshot
 import com.ryno.classrecorder.service.RecorderState
 import com.ryno.classrecorder.ui.MainUiState
 import com.ryno.classrecorder.ui.components.AppSheet
@@ -101,7 +103,9 @@ import java.util.Locale
 private data class CaptureSessionHeader(
     val isRecording: Boolean,
     val isPaused: Boolean,
-    val activeRecording: RecordingRecord?
+    val activeRecording: RecordingRecord?,
+    val activeMicLabel: String?,
+    val isMicFallback: Boolean
 )
 
 /**
@@ -114,6 +118,10 @@ fun RecordScreen(
     recorderState: StateFlow<RecorderState>,
     hasMicPermission: Boolean,
     onRequestMicPermission: () -> Unit,
+    onRequestBluetoothPermission: () -> Unit = {},
+    onSelectAutoMicrophone: () -> Unit = {},
+    onSelectMicrophone: (AudioInputDevice) -> Unit = {},
+    onRefreshAudioInputs: () -> Unit = {},
     onStartRecording: () -> Unit,
     onStopRecording: () -> Unit,
     onDiscardRecording: () -> Unit,
@@ -130,12 +138,20 @@ fun RecordScreen(
             CaptureSessionHeader(
                 isRecording = it.isRecording,
                 isPaused = it.isPaused,
-                activeRecording = it.activeRecording
+                activeRecording = it.activeRecording,
+                activeMicLabel = it.activeMicLabel,
+                isMicFallback = it.isMicFallback
             )
         }.distinctUntilChanged()
     }.collectAsStateWithLifecycle(
         initialValue = recorderState.value.let {
-            CaptureSessionHeader(it.isRecording, it.isPaused, it.activeRecording)
+            CaptureSessionHeader(
+                isRecording = it.isRecording,
+                isPaused = it.isPaused,
+                activeRecording = it.activeRecording,
+                activeMicLabel = it.activeMicLabel,
+                isMicFallback = it.isMicFallback
+            )
         }
     )
 
@@ -147,6 +163,7 @@ fun RecordScreen(
     val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
 
     var showCoursePicker by remember { mutableStateOf(false) }
+    var showMicPicker by remember { mutableStateOf(false) }
     var showLocalMcpSheet by remember { mutableStateOf(false) }
     var showDiscardDialog by remember { mutableStateOf(false) }
     var expandAgentCalls by remember { mutableStateOf(false) }
@@ -465,7 +482,11 @@ fun RecordScreen(
                     recorderState = recorderState,
                     isRecording = session.isRecording,
                     isPaused = session.isPaused,
-                    hasMicPermission = hasMicPermission
+                    hasMicPermission = hasMicPermission,
+                    micState = ui.micState,
+                    activeMicLabel = session.activeMicLabel,
+                    isMicFallback = session.isMicFallback,
+                    onOpenMicPicker = { showMicPicker = true }
                 )
             }
         }
@@ -500,6 +521,19 @@ fun RecordScreen(
                     )
             )
         }
+    }
+
+    if (showMicPicker && !session.isRecording) {
+        MicrophonePickerSheet(
+            state = ui.micState,
+            isRecording = false,
+            hasMicPermission = hasMicPermission,
+            onSelectAuto = onSelectAutoMicrophone,
+            onSelectDevice = onSelectMicrophone,
+            onRequestBluetoothPermission = onRequestBluetoothPermission,
+            onRefreshDevices = onRefreshAudioInputs,
+            onDismiss = { showMicPicker = false }
+        )
     }
 
     if (showCoursePicker) {
@@ -545,7 +579,11 @@ private fun CaptureStageCard(
     recorderState: StateFlow<RecorderState>,
     isRecording: Boolean,
     isPaused: Boolean,
-    hasMicPermission: Boolean
+    hasMicPermission: Boolean,
+    micState: MicUiSnapshot,
+    activeMicLabel: String?,
+    isMicFallback: Boolean,
+    onOpenMicPicker: () -> Unit
 ) {
     val dsh = ClassRecorderTheme.dshColors
     val mono = ClassRecorderTheme.mono
@@ -589,7 +627,19 @@ private fun CaptureStageCard(
                 )
             }
 
-            Spacer(Modifier.height(20.dp))
+            if (hasMicPermission || isRecording) {
+                Spacer(Modifier.height(10.dp))
+                MicrophoneStatusChip(
+                    micState = micState,
+                    isRecording = isRecording,
+                    activeMicLabel = activeMicLabel,
+                    isMicFallback = isMicFallback,
+                    onClick = if (!isRecording) onOpenMicPicker else null
+                )
+                Spacer(Modifier.height(10.dp))
+            } else {
+                Spacer(Modifier.height(20.dp))
+            }
 
             LiveRecordingWaveform(
                 recorderState = recorderState,

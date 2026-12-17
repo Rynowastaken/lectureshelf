@@ -45,6 +45,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
@@ -70,6 +71,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.ryno.classrecorder.core.PortalScheduleEndpoint
 import com.ryno.classrecorder.core.RecordingRecord
+import com.ryno.classrecorder.service.AndroidAudioInputMonitor
 import com.ryno.classrecorder.ui.MainViewModel
 import com.ryno.classrecorder.ui.components.BackdropVeil
 import com.ryno.classrecorder.ui.components.DshBackdrop
@@ -155,9 +157,22 @@ fun ClassRecorderApp(vm: MainViewModel = viewModel()) {
         vm.recorderState.map { it.isRecording }.distinctUntilChanged()
     }.collectAsStateWithLifecycle(initialValue = false)
 
+    val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    LaunchedEffect(vm, lifecycleOwner) {
+    var hasMicPermission by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED
+        )
+    }
+
+    LaunchedEffect(vm, lifecycleOwner, context) {
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            hasMicPermission = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            vm.refreshAudioInputs()
             vm.refreshLanIp()
             while (true) {
                 vm.refreshForegroundTick()
@@ -166,7 +181,13 @@ fun ClassRecorderApp(vm: MainViewModel = viewModel()) {
         }
     }
 
-    val context = LocalContext.current
+    DisposableEffect(context, vm) {
+        val unregister = AndroidAudioInputMonitor.registerDeviceCallback(context) {
+            vm.refreshAudioInputs()
+        }
+        onDispose { unregister() }
+    }
+
     val reduced = ClassRecorderTheme.reducedMotion
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
@@ -192,17 +213,22 @@ fun ClassRecorderApp(vm: MainViewModel = viewModel()) {
 
     val overlayOpen = playbackRecording != null || showSettings
 
-    var hasMicPermission by remember {
-        mutableStateOf(
-            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
-                PackageManager.PERMISSION_GRANTED
-        )
-    }
-
     val permLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { grants ->
-        hasMicPermission = grants[Manifest.permission.RECORD_AUDIO] == true
+    ) { _ ->
+        hasMicPermission = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        vm.refreshAudioInputs()
+    }
+    val bluetoothPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        vm.refreshAudioInputs()
+        if (!granted) {
+            vm.showMessage("Bluetooth permission denied · Using default mic")
+        }
     }
     val timetablePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri?.let(vm::importSchedule)
@@ -235,6 +261,12 @@ fun ClassRecorderApp(vm: MainViewModel = viewModel()) {
             perms.add(Manifest.permission.POST_NOTIFICATIONS)
         }
         permLauncher.launch(perms.toTypedArray())
+    }
+
+    fun requestBluetoothPermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            bluetoothPermLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
+        }
     }
 
     LaunchedEffect(ui.statusMessage) {
@@ -285,6 +317,10 @@ fun ClassRecorderApp(vm: MainViewModel = viewModel()) {
                             recorderState = vm.recorderState,
                             hasMicPermission = hasMicPermission,
                             onRequestMicPermission = ::requestPermissions,
+                            onRequestBluetoothPermission = ::requestBluetoothPermission,
+                            onSelectAutoMicrophone = vm::selectAutoMicrophone,
+                            onSelectMicrophone = vm::selectMicrophone,
+                            onRefreshAudioInputs = vm::refreshAudioInputs,
                             onStartRecording = vm::startRecording,
                             onStopRecording = vm::stopRecording,
                             onDiscardRecording = vm::discardRecording,
@@ -421,7 +457,14 @@ fun ClassRecorderApp(vm: MainViewModel = viewModel()) {
             PushScreenOverlay(visible = showSettings, reduced = reduced) {
                 SettingsScreen(
                     ui = ui,
+                    isRecording = isRecording,
+                    hasMicPermission = hasMicPermission,
                     onDismiss = { showSettings = false },
+                    onRequestMicPermission = ::requestPermissions,
+                    onRequestBluetoothPermission = ::requestBluetoothPermission,
+                    onSelectAutoMicrophone = vm::selectAutoMicrophone,
+                    onSelectMicrophone = vm::selectMicrophone,
+                    onRefreshAudioInputs = vm::refreshAudioInputs,
                     onSelectThemeMode = vm::setThemeMode,
                     onSelectAccentId = vm::setAccentId,
                     onSaveFilenameTemplate = vm::saveFilenameTemplate,
