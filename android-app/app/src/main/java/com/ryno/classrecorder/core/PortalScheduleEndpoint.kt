@@ -35,6 +35,7 @@ internal data class PortalScheduleEndpoint private constructor(
 
     companion object {
         const val TIMETABLE_PATH = "/api/class-schedule"
+        private const val CLOUDFLARE_ACCESS_SUFFIX = ".cloudflareaccess.com"
         private val PERSONAL_PORTAL_IDENTITY_HOSTS = setOf(
             "discord-access-oidc.rynowastaken.workers.dev",
             "osu-access-oidc.rynowastaken.workers.dev",
@@ -56,10 +57,12 @@ internal data class PortalScheduleEndpoint private constructor(
         fun accessHost(url: String): String? {
             val uri = httpsUri(url) ?: return null
             val host = uri.host.lowercase(Locale.ROOT)
-            return host.takeIf {
-                canonicalPort(uri.port) == -1 && it.endsWith(".cloudflareaccess.com") &&
-                    uri.rawPath.startsWith("/cdn-cgi/access/")
+            if (canonicalPort(uri.port) != -1 || !host.endsWith(CLOUDFLARE_ACCESS_SUFFIX)) {
+                return null
             }
+            val label = host.removeSuffix(CLOUDFLARE_ACCESS_SUFFIX)
+            if (label.isEmpty() || '.' in label) return null
+            return host.takeIf { uri.rawPath.startsWith("/cdn-cgi/access/") }
         }
 
         private fun canonicalPort(port: Int): Int = if (port == 443) -1 else port

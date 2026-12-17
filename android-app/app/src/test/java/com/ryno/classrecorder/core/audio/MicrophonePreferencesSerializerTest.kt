@@ -3,6 +3,7 @@ package com.ryno.classrecorder.core.audio
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.Locale
 
 class MicrophonePreferencesSerializerTest {
 
@@ -18,6 +19,7 @@ class MicrophonePreferencesSerializerTest {
     @Test
     fun specificWithInvalidDeviceTypeFallsBackToAuto() {
         val corrupt = mapOf(
+            MicrophonePreferencesSerializer.KEY_SCHEMA_VERSION to MicrophonePreferencesSerializer.CURRENT_SCHEMA_VERSION,
             MicrophonePreferencesSerializer.KEY_MODE to MicrophonePreferencesSerializer.MODE_SPECIFIC,
             MicrophonePreferencesSerializer.KEY_DEVICE_TYPE to 0,
             MicrophonePreferencesSerializer.KEY_DISPLAY_NAME to "Broken"
@@ -25,10 +27,71 @@ class MicrophonePreferencesSerializerTest {
         assertEquals(AudioInputSelection.Auto, MicrophonePreferencesSerializer.parseFromMap(corrupt))
 
         val negative = mapOf(
+            MicrophonePreferencesSerializer.KEY_SCHEMA_VERSION to MicrophonePreferencesSerializer.CURRENT_SCHEMA_VERSION,
             MicrophonePreferencesSerializer.KEY_MODE to MicrophonePreferencesSerializer.MODE_SPECIFIC,
             MicrophonePreferencesSerializer.KEY_DEVICE_TYPE to -5
         )
         assertEquals(AudioInputSelection.Auto, MicrophonePreferencesSerializer.parseFromMap(negative))
+
+        val unsupportedA2dp = mapOf(
+            MicrophonePreferencesSerializer.KEY_SCHEMA_VERSION to MicrophonePreferencesSerializer.CURRENT_SCHEMA_VERSION,
+            MicrophonePreferencesSerializer.KEY_MODE to MicrophonePreferencesSerializer.MODE_SPECIFIC,
+            MicrophonePreferencesSerializer.KEY_DEVICE_TYPE to AudioDeviceTypes.TYPE_BLUETOOTH_A2DP
+        )
+        assertEquals(AudioInputSelection.Auto, MicrophonePreferencesSerializer.parseFromMap(unsupportedA2dp))
+
+        val unsupportedUnknownId = mapOf(
+            MicrophonePreferencesSerializer.KEY_SCHEMA_VERSION to MicrophonePreferencesSerializer.CURRENT_SCHEMA_VERSION,
+            MicrophonePreferencesSerializer.KEY_MODE to MicrophonePreferencesSerializer.MODE_SPECIFIC,
+            MicrophonePreferencesSerializer.KEY_DEVICE_TYPE to 999
+        )
+        assertEquals(AudioInputSelection.Auto, MicrophonePreferencesSerializer.parseFromMap(unsupportedUnknownId))
+    }
+
+    @Test
+    fun invalidOrMissingSchemaVersionFallsBackToAuto() {
+        val futureVersion = mapOf(
+            MicrophonePreferencesSerializer.KEY_SCHEMA_VERSION to 2,
+            MicrophonePreferencesSerializer.KEY_MODE to MicrophonePreferencesSerializer.MODE_SPECIFIC,
+            MicrophonePreferencesSerializer.KEY_DEVICE_TYPE to AudioDeviceTypes.TYPE_USB_DEVICE,
+            MicrophonePreferencesSerializer.KEY_DISPLAY_NAME to "Rode NT-USB"
+        )
+        assertEquals(AudioInputSelection.Auto, MicrophonePreferencesSerializer.parseFromMap(futureVersion))
+
+        val badVersionString = mapOf(
+            MicrophonePreferencesSerializer.KEY_SCHEMA_VERSION to "v1",
+            MicrophonePreferencesSerializer.KEY_MODE to MicrophonePreferencesSerializer.MODE_SPECIFIC,
+            MicrophonePreferencesSerializer.KEY_DEVICE_TYPE to AudioDeviceTypes.TYPE_USB_DEVICE
+        )
+        assertEquals(AudioInputSelection.Auto, MicrophonePreferencesSerializer.parseFromMap(badVersionString))
+
+        val missingVersion = mapOf(
+            MicrophonePreferencesSerializer.KEY_MODE to MicrophonePreferencesSerializer.MODE_SPECIFIC,
+            MicrophonePreferencesSerializer.KEY_DEVICE_TYPE to AudioDeviceTypes.TYPE_USB_DEVICE,
+            MicrophonePreferencesSerializer.KEY_DISPLAY_NAME to "Rode NT-USB"
+        )
+        assertEquals(AudioInputSelection.Auto, MicrophonePreferencesSerializer.parseFromMap(missingVersion))
+    }
+
+    @Test
+    fun parsesSpecificModeCorrectlyUnderTurkishLocale() {
+        val previousLocale = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale("tr", "TR"))
+            val map = mapOf(
+                MicrophonePreferencesSerializer.KEY_SCHEMA_VERSION to MicrophonePreferencesSerializer.CURRENT_SCHEMA_VERSION,
+                MicrophonePreferencesSerializer.KEY_MODE to "specific",
+                MicrophonePreferencesSerializer.KEY_DEVICE_TYPE to AudioDeviceTypes.TYPE_USB_DEVICE,
+                MicrophonePreferencesSerializer.KEY_ADDRESS to "card=1;device=0",
+                MicrophonePreferencesSerializer.KEY_PRODUCT_NAME to "Shure MV7",
+                MicrophonePreferencesSerializer.KEY_DISPLAY_NAME to "Shure MV7"
+            )
+            val decoded = MicrophonePreferencesSerializer.parseFromMap(map)
+            assertTrue(decoded is AudioInputSelection.Specific)
+            assertEquals("Shure MV7", (decoded as AudioInputSelection.Specific).descriptor.displayName)
+        } finally {
+            Locale.setDefault(previousLocale)
+        }
     }
 
     @Test

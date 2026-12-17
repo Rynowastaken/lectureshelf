@@ -5,6 +5,10 @@
     public java.lang.String startRecordingFromAgent(java.lang.String);
     public java.lang.String stopRecordingFromAgent();
 }
+-keep class com.ryno.classrecorder.core.AppRecordingBridge {
+    public java.lang.String startRecordingFromAgent(java.lang.String);
+    public java.lang.String stopRecordingFromAgent();
+}
 
 # Shizuku provider & binder IPC
 -keep class rikka.shizuku.** { *; }

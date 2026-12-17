@@ -4,7 +4,12 @@ import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.util.LruCache
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.nio.ByteBuffer
@@ -20,7 +25,10 @@ import kotlin.math.sqrt
  */
 object AudioWaveformDecoder {
 
+    private const val MAX_UNKNOWN_DURATION_PEAKS = 4_096
+
     private val peakCache = object : LruCache<String, List<Float>>(24) {}
+    private val decodeSemaphore = Semaphore(1)
 
     suspend fun extractPeaks(
         filePath: String,
@@ -36,81 +44,90 @@ object AudioWaveformDecoder {
             peakCache.get(cacheKey)?.let { return@withContext it }
         }
 
-        val extractor = MediaExtractor()
-        var codec: MediaCodec? = null
-        val decoded = try {
-            extractor.setDataSource(file.absolutePath)
-            var audioTrack = -1
-            var format: MediaFormat? = null
-            for (i in 0 until extractor.trackCount) {
-                val tf = extractor.getTrackFormat(i)
-                val mime = tf.getString(MediaFormat.KEY_MIME).orEmpty()
-                if (mime.startsWith("audio/")) {
-                    audioTrack = i
-                    format = tf
-                    break
-                }
-            }
-            if (audioTrack < 0 || format == null) return@withContext emptyList()
-            extractor.selectTrack(audioTrack)
-
-            val mime = format.getString(MediaFormat.KEY_MIME) ?: return@withContext emptyList()
-            val durationUs = if (format.containsKey(MediaFormat.KEY_DURATION)) {
-                format.getLong(MediaFormat.KEY_DURATION).coerceAtLeast(1L)
-            } else {
-                0L
-            }
-
-            codec = MediaCodec.createDecoderByType(mime).apply {
-                configure(format, null, null, 0)
-                start()
-            }
-
-            val buckets = FloatArray(bucketCount)
-            val info = MediaCodec.BufferInfo()
-            val useWindowSeek = durationUs > 30_000_000L
-
-            if (useWindowSeek) {
-                decodeSeekWindowsContinuous(
-                    extractor = extractor,
-                    codec = codec,
-                    info = info,
-                    durationUs = durationUs,
-                    buckets = buckets
-                )
-            } else {
-                decodeFullStream(
-                    extractor = extractor,
-                    codec = codec,
-                    info = info,
-                    durationUs = durationUs,
-                    buckets = buckets
-                )
-            }
-
-            val maxPeak = buckets.maxOrNull() ?: 0f
-            if (maxPeak <= 0.002f) {
-                List(bucketCount) { 0.08f }
-            } else {
-                val normScale = 1f / maxPeak.coerceAtLeast(0.05f)
-                buckets.map { raw ->
-                    sqrt((raw * normScale).coerceIn(0f, 1f))
-                }
-            }
-        } catch (_: Exception) {
-            emptyList()
-        } finally {
-            runCatching { codec?.stop() }
-            runCatching { codec?.release() }
-            runCatching { extractor.release() }
-        }
-
-        if (decoded.isNotEmpty()) {
+        decodeSemaphore.withPermit {
+            currentCoroutineContext().ensureActive()
             synchronized(peakCache) {
-                peakCache.put(cacheKey, decoded)
+                peakCache.get(cacheKey)?.let { return@withContext it }
             }
+
+            val extractor = MediaExtractor()
+            var codec: MediaCodec? = null
+            val decoded = try {
+                extractor.setDataSource(file.absolutePath)
+                var audioTrack = -1
+                var format: MediaFormat? = null
+                for (i in 0 until extractor.trackCount) {
+                    val tf = extractor.getTrackFormat(i)
+                    val mime = tf.getString(MediaFormat.KEY_MIME).orEmpty()
+                    if (mime.startsWith("audio/")) {
+                        audioTrack = i
+                        format = tf
+                        break
+                    }
+                }
+                if (audioTrack < 0 || format == null) return@withContext emptyList()
+                extractor.selectTrack(audioTrack)
+
+                val mime = format.getString(MediaFormat.KEY_MIME) ?: return@withContext emptyList()
+                val durationUs = if (format.containsKey(MediaFormat.KEY_DURATION)) {
+                    format.getLong(MediaFormat.KEY_DURATION).coerceAtLeast(0L)
+                } else {
+                    0L
+                }
+
+                val createdCodec = MediaCodec.createDecoderByType(mime)
+                codec = createdCodec
+                createdCodec.configure(format, null, null, 0)
+                createdCodec.start()
+
+                val buckets = FloatArray(bucketCount)
+                val info = MediaCodec.BufferInfo()
+                val useWindowSeek = durationUs > 30_000_000L
+
+                if (useWindowSeek) {
+                    decodeSeekWindowsContinuous(
+                        extractor = extractor,
+                        codec = createdCodec,
+                        info = info,
+                        durationUs = durationUs,
+                        buckets = buckets
+                    )
+                } else {
+                    decodeFullStream(
+                        extractor = extractor,
+                        codec = createdCodec,
+                        info = info,
+                        durationUs = durationUs,
+                        buckets = buckets
+                    )
+                }
+
+                val maxPeak = buckets.maxOrNull() ?: 0f
+                if (maxPeak <= 0.002f) {
+                    List(bucketCount) { 0.08f }
+                } else {
+                    val normScale = 1f / maxPeak.coerceAtLeast(0.05f)
+                    buckets.map { raw ->
+                        sqrt((raw * normScale).coerceIn(0f, 1f))
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                emptyList()
+            } finally {
+                runCatching { codec?.stop() }
+                runCatching { codec?.release() }
+                runCatching { extractor.release() }
+            }
+
+            if (decoded.isNotEmpty()) {
+                synchronized(peakCache) {
+                    peakCache.put(cacheKey, decoded)
+                }
+            }
+            decoded
         }
-        decoded
     }
 
     /**
@@ -118,7 +135,7 @@ object AudioWaveformDecoder {
      * (packet 0 primes the MDCT overlap; packet 1 yields the clean window amplitude), avoiding
      * 72× binder flush round-trips on hardware/C2 decoders.
      */
-    private fun decodeSeekWindowsContinuous(
+    private suspend fun decodeSeekWindowsContinuous(
         extractor: MediaExtractor,
         codec: MediaCodec,
         info: MediaCodec.BufferInfo,
@@ -135,8 +152,10 @@ object AudioWaveformDecoder {
         var safetyLoops = 0
 
         while (!outputDone && safetyLoops++ < 2_000) {
+            currentCoroutineContext().ensureActive()
             var waitedInputOnce = false
             while (!inputDone) {
+                currentCoroutineContext().ensureActive()
                 val timeoutUs = if (!waitedInputOnce) {
                     waitedInputOnce = true
                     500L
@@ -150,7 +169,9 @@ object AudioWaveformDecoder {
                 var queued = false
                 while (bucketIdx < bucketCount && !queued) {
                     if (packetInBucket == 0) {
-                        val targetUs = (durationUs * bucketIdx.toLong()) / bucketCount.toLong()
+                        val targetUs = ((durationUs.toDouble() * bucketIdx.toDouble()) / bucketCount.toDouble())
+                            .toLong()
+                            .coerceIn(0L, durationUs)
                         extractor.seekTo(targetUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
                     }
                     val read = if (inBuf != null) extractor.readSampleData(inBuf, 0) else -1
@@ -164,9 +185,9 @@ object AudioWaveformDecoder {
                     } else {
                         val syntheticPts = (bucketIdx * 200_000L) + (packetInBucket * 80_000L)
                         codec.queueInputBuffer(inIdx, 0, read, syntheticPts, 0)
-                        extractor.advance()
+                        val advanced = extractor.advance()
                         packetInBucket++
-                        if (packetInBucket >= 2) {
+                        if (!advanced || packetInBucket >= 2) {
                             packetInBucket = 0
                             bucketIdx++
                         }
@@ -212,7 +233,7 @@ object AudioWaveformDecoder {
         }
     }
 
-    private fun decodeFullStream(
+    private suspend fun decodeFullStream(
         extractor: MediaExtractor,
         codec: MediaCodec,
         info: MediaCodec.BufferInfo,
@@ -220,14 +241,16 @@ object AudioWaveformDecoder {
         buckets: FloatArray
     ) {
         val bucketCount = buckets.size
+        val unknownDurationPeaks = if (durationUs == 0L) ArrayList<Float>(256) else null
         var inputDone = false
         var outputDone = false
-        var decodedFrames = 0
         var safetyLoops = 0
 
         while (!outputDone && safetyLoops++ < 4_000) {
+            currentCoroutineContext().ensureActive()
             var waitedInputOnce = false
             while (!inputDone) {
+                currentCoroutineContext().ensureActive()
                 val timeoutUs = if (!waitedInputOnce) {
                     waitedInputOnce = true
                     500L
@@ -243,8 +266,13 @@ object AudioWaveformDecoder {
                     inputDone = true
                 } else {
                     val pts = extractor.sampleTime.coerceAtLeast(0L)
-                    codec.queueInputBuffer(inIdx, 0, read, pts, 0)
-                    extractor.advance()
+                    val advanced = extractor.advance()
+                    if (!advanced) {
+                        codec.queueInputBuffer(inIdx, 0, read, pts, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                        inputDone = true
+                    } else {
+                        codec.queueInputBuffer(inIdx, 0, read, pts, 0)
+                    }
                 }
             }
 
@@ -253,22 +281,37 @@ object AudioWaveformDecoder {
                 val outBuf = codec.getOutputBuffer(outIdx)
                 if (outBuf != null && info.size >= 2) {
                     val peak = measurePcm16Peak(outBuf, info.offset, info.size)
-                    val bucket = if (durationUs > 0L) {
-                        ((info.presentationTimeUs.coerceIn(0L, durationUs) * bucketCount) / (durationUs + 1L))
+                    if (unknownDurationPeaks != null) {
+                        if (unknownDurationPeaks.size < MAX_UNKNOWN_DURATION_PEAKS) {
+                            unknownDurationPeaks.add(peak)
+                        }
+                        if (unknownDurationPeaks.size >= MAX_UNKNOWN_DURATION_PEAKS) {
+                            outputDone = true
+                        }
+                    } else {
+                        val clampedPts = info.presentationTimeUs.coerceIn(0L, durationUs)
+                        val bucket = ((clampedPts.toDouble() / (durationUs.toDouble() + 1.0)) * bucketCount.toDouble())
                             .toInt()
                             .coerceIn(0, bucketCount - 1)
-                    } else {
-                        decodedFrames % bucketCount
+                        buckets[bucket] = max(buckets[bucket], peak)
                     }
-                    buckets[bucket] = max(buckets[bucket], peak)
-                    decodedFrames++
                 }
                 codec.releaseOutputBuffer(outIdx, false)
-                if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0 || outputDone) {
                     outputDone = true
                     break
                 }
                 outIdx = codec.dequeueOutputBuffer(info, 0L)
+            }
+        }
+
+        if (unknownDurationPeaks != null && unknownDurationPeaks.isNotEmpty()) {
+            val totalPeaks = unknownDurationPeaks.size
+            for (i in 0 until totalPeaks) {
+                val bucket = ((i.toDouble() / totalPeaks.toDouble()) * bucketCount.toDouble())
+                    .toInt()
+                    .coerceIn(0, bucketCount - 1)
+                buckets[bucket] = max(buckets[bucket], unknownDurationPeaks[i])
             }
         }
     }

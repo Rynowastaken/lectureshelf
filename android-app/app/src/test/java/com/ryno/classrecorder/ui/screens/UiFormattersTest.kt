@@ -31,6 +31,34 @@ class UiFormattersTest {
     }
 
     @Test
+    fun previewsFilenameUsesGenericEnglishDefaults() {
+        val out = UiFormatters.previewFilename(
+            template = "{class} - {room} - {teacher}",
+            dateFormat = "yyyy-MM-dd"
+        )
+        assertEquals("Intro to Algorithms - Room 204 - Instructor.m4a", out)
+    }
+
+    @Test
+    fun sanitizesWindowsReservedNamesAndCapsLength() {
+        assertEquals("CON_", UiFormatters.sanitizePathSegment("CON"))
+        assertEquals("prn_", UiFormatters.sanitizePathSegment("prn"))
+        assertEquals("aux_", UiFormatters.sanitizePathSegment("aux"))
+        assertEquals("NUL_", UiFormatters.sanitizePathSegment("NUL"))
+        assertEquals("com1_", UiFormatters.sanitizePathSegment("com1"))
+        assertEquals("COM9_", UiFormatters.sanitizePathSegment("COM9"))
+        assertEquals("lpt1_", UiFormatters.sanitizePathSegment("lpt1"))
+        assertEquals("LPT9_", UiFormatters.sanitizePathSegment("LPT9"))
+        assertEquals("NUL_.m4a", UiFormatters.sanitizePathSegment("NUL.m4a"))
+        assertEquals("CONSOLE", UiFormatters.sanitizePathSegment("CONSOLE"))
+
+        val longName = "a".repeat(150)
+        val sanitized = UiFormatters.sanitizePathSegment(longName)
+        assertEquals(100, sanitized.length)
+        assertEquals("a".repeat(100), sanitized)
+    }
+
+    @Test
     fun formatsDurationTabular() {
         assertEquals("00:05", UiFormatters.formatDuration(5_200L))
         assertEquals("48:12", UiFormatters.formatDuration((48 * 60 + 12) * 1000L))

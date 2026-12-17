@@ -6,6 +6,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
@@ -17,6 +18,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
@@ -46,6 +48,7 @@ import com.ryno.classrecorder.ui.theme.AppShape
 import com.ryno.classrecorder.ui.theme.AppSpace
 import com.ryno.classrecorder.ui.theme.ClassRecorderTheme
 import com.ryno.classrecorder.ui.theme.GlassTier
+import com.ryno.classrecorder.ui.theme.tabular
 import kotlin.math.roundToInt
 
 /**
@@ -101,22 +104,27 @@ fun AppSheet(
 
         CompositionLocalProvider(LocalWindowBlurActive provides windowBlurReady) {
             GlassSurface(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .statusBarsPadding(),
                 tier = GlassTier.Sheet,
                 shape = AppShape.sheetTop
             ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .navigationBarsPadding()
-                        .imePadding()
-                        .padding(bottom = 16.dp)
-                ) {
-                    SheetDragHandle(onDismiss = onDismiss)
-                    if (!title.isNullOrBlank()) {
-                        SheetHeader(title = title)
+                BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                    val (startInset, endInset) = rememberSafeSideInsets(maxWidth)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .navigationBarsPadding()
+                            .imePadding()
+                            .padding(start = startInset, end = endInset, bottom = 16.dp)
+                    ) {
+                        SheetDragHandle(onDismiss = onDismiss)
+                        if (!title.isNullOrBlank()) {
+                            SheetHeader(title = title)
+                        }
+                        content()
                     }
-                    content()
                 }
             }
         }
@@ -239,7 +247,7 @@ fun SheetGroup(
         if (!title.isNullOrBlank()) {
             Text(
                 text = title,
-                style = MaterialTheme.typography.labelLarge,
+                style = MaterialTheme.typography.labelLarge.tabular(),
                 color = dsh.textTertiary,
                 modifier = Modifier
                     .padding(start = 8.dp, end = 8.dp, bottom = 8.dp)

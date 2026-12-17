@@ -29,7 +29,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -52,6 +54,7 @@ import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -72,6 +75,7 @@ import com.ryno.classrecorder.ui.components.DshConfirmSheet
 import com.ryno.classrecorder.ui.components.DshIcons
 import com.ryno.classrecorder.ui.components.DshPrimaryButton
 import com.ryno.classrecorder.ui.components.DshSecondaryButton
+import com.ryno.classrecorder.ui.components.GlassIconButton
 import com.ryno.classrecorder.ui.components.GlassPill
 import com.ryno.classrecorder.ui.components.GlassSurface
 import com.ryno.classrecorder.ui.components.ListCardDivider
@@ -105,7 +109,8 @@ private data class CaptureSessionHeader(
     val isPaused: Boolean,
     val activeRecording: RecordingRecord?,
     val activeMicLabel: String?,
-    val isMicFallback: Boolean
+    val isMicFallback: Boolean,
+    val isExternalActiveMic: Boolean
 )
 
 /**
@@ -129,6 +134,8 @@ fun RecordScreen(
     onSelectCourseOverride: (CourseSlot?) -> Unit,
     onOpenSchedule: () -> Unit = {},
     onToggleMcp: () -> Unit = {},
+    onSetMcpAllowLan: (Boolean) -> Unit = {},
+    onRotateMcpToken: () -> Unit = {},
     onShowMessage: (String) -> Unit = {},
     topContentInset: Dp = 0.dp,
     onScrolledUnderChange: (Float) -> Unit = {}
@@ -140,7 +147,8 @@ fun RecordScreen(
                 isPaused = it.isPaused,
                 activeRecording = it.activeRecording,
                 activeMicLabel = it.activeMicLabel,
-                isMicFallback = it.isMicFallback
+                isMicFallback = it.isMicFallback,
+                isExternalActiveMic = it.isExternalActiveMic
             )
         }.distinctUntilChanged()
     }.collectAsStateWithLifecycle(
@@ -150,7 +158,8 @@ fun RecordScreen(
                 isPaused = it.isPaused,
                 activeRecording = it.activeRecording,
                 activeMicLabel = it.activeMicLabel,
-                isMicFallback = it.isMicFallback
+                isMicFallback = it.isMicFallback,
+                isExternalActiveMic = it.isExternalActiveMic
             )
         }
     )
@@ -250,7 +259,7 @@ fun RecordScreen(
         ui.currentClass != null -> ui.currentClass.course.teacher
         else -> ""
     }
-    val activeSlot = ui.currentClass?.slot.orEmpty()
+    val activeSlot = if (ui.selectedCourseOverride != null) "" else ui.currentClass?.slot.orEmpty()
     var liveNowDate by remember { mutableStateOf(LocalDate.now()) }
     var liveNowTime by remember {
         mutableStateOf(LocalTime.now().format(DateTimeFormatter.ofPattern("HHmm", Locale.US)))
@@ -288,6 +297,13 @@ fun RecordScreen(
     }
 
     val dockReservedHeight = navBottom + 96.dp
+    val openCourseOrSchedule = {
+        if (distinctCourses.isEmpty()) {
+            onOpenSchedule()
+        } else {
+            showCoursePicker = true
+        }
+    }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val (startInset, endInset) = rememberSafeSideInsets(maxWidth)
@@ -315,33 +331,39 @@ fun RecordScreen(
                     GlassSurface(
                         modifier = Modifier.fillMaxWidth(),
                         tier = GlassTier.Card,
-                        shape = AppShape.radiusMd,
+                        shape = AppShape.radiusLg,
                         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp)
                     ) {
-                        Row(
+                        Column(
                             modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            SettingsIcon(
-                                icon = DshIcons.MicOff,
-                                danger = true
-                            )
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "Microphone access needed",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = scheme.onSurface
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                SettingsIcon(
+                                    icon = DshIcons.MicOff,
+                                    danger = true
                                 )
-                                Text(
-                                    text = "Grant audio permission to capture classroom lectures.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = dsh.textTertiary
-                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Microphone access needed",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = scheme.onSurface
+                                    )
+                                    Text(
+                                        text = "Grant audio permission to capture classroom lectures.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = dsh.textTertiary
+                                    )
+                                }
                             }
                             DshSecondaryButton(
                                 label = "Allow microphone",
-                                onClick = onRequestMicPermission
+                                onClick = onRequestMicPermission,
+                                modifier = Modifier.fillMaxWidth()
                             )
                         }
                     }
@@ -349,6 +371,7 @@ fun RecordScreen(
             }
 
             item(key = "course_overview") {
+                val mcpHost = if (ui.mcpAllowLan) ui.lanIp else "127.0.0.1"
                 OverviewCard(
                     leading = {
                         OverviewGlyph(
@@ -377,20 +400,12 @@ fun RecordScreen(
                             )
                         }
                     },
-                    onClick = if (!session.isRecording) {
-                        {
-                            if (distinctCourses.isEmpty()) {
-                                onOpenSchedule()
-                            } else {
-                                showCoursePicker = true
-                            }
-                        }
-                    } else null,
+                    onClick = if (!session.isRecording) openCourseOrSchedule else null,
                     footer = {
                         OverviewFooterRow(
                             tone = if (ui.mcpStatus.running) StatusTone.Ok else StatusTone.Idle,
                             text = if (ui.mcpStatus.running) {
-                                "MCP · http://${ui.lanIp}:${ui.mcpStatus.port}/mcp"
+                                "MCP · http://$mcpHost:${ui.mcpStatus.port}/mcp"
                             } else {
                                 "MCP · Server stopped"
                             }
@@ -486,6 +501,7 @@ fun RecordScreen(
                     micState = ui.micState,
                     activeMicLabel = session.activeMicLabel,
                     isMicFallback = session.isMicFallback,
+                    isExternalActiveMic = session.isExternalActiveMic,
                     onOpenMicPicker = { showMicPicker = true }
                 )
             }
@@ -506,7 +522,7 @@ fun RecordScreen(
                 isRecording = session.isRecording,
                 isPaused = session.isPaused,
                 hasMicPermission = hasMicPermission,
-                onOpenCoursePicker = { showCoursePicker = true },
+                onOpenCoursePicker = openCourseOrSchedule,
                 onRequestMicPermission = onRequestMicPermission,
                 onStart = onStartRecording,
                 onTogglePause = onTogglePause,
@@ -554,7 +570,11 @@ fun RecordScreen(
             ui = ui,
             onDismiss = { showLocalMcpSheet = false },
             onToggleMcp = onToggleMcp,
-            onCopied = onShowMessage
+            onCopied = onShowMessage,
+            authToken = ui.mcpAuthToken,
+            allowLan = ui.mcpAllowLan,
+            onSetAllowLan = onSetMcpAllowLan,
+            onRotateToken = onRotateMcpToken
         )
     }
 
@@ -583,6 +603,7 @@ private fun CaptureStageCard(
     micState: MicUiSnapshot,
     activeMicLabel: String?,
     isMicFallback: Boolean,
+    isExternalActiveMic: Boolean,
     onOpenMicPicker: () -> Unit
 ) {
     val dsh = ClassRecorderTheme.dshColors
@@ -634,6 +655,7 @@ private fun CaptureStageCard(
                     isRecording = isRecording,
                     activeMicLabel = activeMicLabel,
                     isMicFallback = isMicFallback,
+                    isExternalActiveMic = isExternalActiveMic,
                     onClick = if (!isRecording) onOpenMicPicker else null
                 )
                 Spacer(Modifier.height(10.dp))
@@ -848,24 +870,15 @@ private fun CaptureComposerDock(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    GlassSurface(
-                        modifier = Modifier.size(52.dp),
+                    GlassIconButton(
+                        icon = DshIcons.DeleteOutline,
+                        contentDescription = "Discard recording",
                         tier = GlassTier.Pill,
-                        circle = true,
+                        visualSize = 52.dp,
+                        iconSize = 22.dp,
+                        iconTint = dsh.danger,
                         onClick = onDiscard
-                    ) {
-                        Box(
-                            modifier = Modifier.fillMaxSize(),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = DshIcons.DeleteOutline,
-                                contentDescription = "Discard recording",
-                                tint = dsh.danger,
-                                modifier = Modifier.size(22.dp)
-                            )
-                        }
-                    }
+                    )
 
                     if (isPaused) {
                         DshPrimaryButton(
@@ -912,58 +925,69 @@ private fun CoursePickerSheet(
         onDismiss = onDismiss,
         title = "Tag recording course"
     ) {
-        SheetGroup {
-            ListPageRow(
-                title = "Automatic from schedule",
-                subtitle = currentClassName?.let { "Currently matches $it" }
-                    ?: "Uses current timetable slot or Uncategorized",
-                leading = {
-                    SettingsIcon(icon = DshIcons.AutoAwesome, tintSlot = 0)
-                },
-                trailing = if (selectedOverride == null) {
-                    {
-                        Icon(
-                            imageVector = DshIcons.Check,
-                            contentDescription = "Selected",
-                            tint = scheme.primary
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+        ) {
+            SheetGroup {
+                val isAutoSelected = selectedOverride == null
+                ListPageRow(
+                    title = "Automatic from schedule",
+                    subtitle = currentClassName?.let { "Currently matches $it" }
+                        ?: "Uses current timetable slot or Uncategorized",
+                    modifier = Modifier.semantics { selected = isAutoSelected },
+                    leading = {
+                        SettingsIcon(icon = DshIcons.AutoAwesome, tintSlot = 0)
+                    },
+                    trailing = if (isAutoSelected) {
+                        {
+                            Icon(
+                                imageVector = DshIcons.Check,
+                                contentDescription = "Selected",
+                                tint = scheme.primary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    } else null,
+                    showChevron = false,
+                    onClick = { onSelect(null) }
+                )
+            }
+
+            if (courses.isNotEmpty()) {
+                SheetGroup(title = "Courses") {
+                    courses.forEachIndexed { idx, course ->
+                        if (idx > 0) ListCardDivider(startIndent = 60.dp)
+                        val isSelected = selectedOverride?.name == course.name
+                        val sub = listOfNotNull(
+                            course.room.takeIf { it.isNotBlank() },
+                            course.teacher.takeIf { it.isNotBlank() }
+                        ).joinToString(" · ").ifBlank { null }
+                        ListPageRow(
+                            title = course.name,
+                            subtitle = sub,
+                            modifier = Modifier.semantics { selected = isSelected },
+                            leading = {
+                                SettingsIcon(
+                                    icon = DshIcons.School,
+                                    identityKey = course.name
+                                )
+                            },
+                            trailing = if (isSelected) {
+                                {
+                                    Icon(
+                                        imageVector = DshIcons.Check,
+                                        contentDescription = "Selected",
+                                        tint = scheme.primary,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                            } else null,
+                            showChevron = false,
+                            onClick = { onSelect(course) }
                         )
                     }
-                } else null,
-                showChevron = false,
-                onClick = { onSelect(null) }
-            )
-        }
-
-        if (courses.isNotEmpty()) {
-            SheetGroup(title = "Courses") {
-                courses.forEachIndexed { idx, course ->
-                    if (idx > 0) ListCardDivider(startIndent = 60.dp)
-                    val selected = selectedOverride?.name == course.name
-                    val sub = listOfNotNull(
-                        course.room.takeIf { it.isNotBlank() },
-                        course.teacher.takeIf { it.isNotBlank() }
-                    ).joinToString(" · ").ifBlank { null }
-                    ListPageRow(
-                        title = course.name,
-                        subtitle = sub,
-                        leading = {
-                            SettingsIcon(
-                                icon = DshIcons.School,
-                                identityKey = course.name
-                            )
-                        },
-                        trailing = if (selected) {
-                            {
-                                Icon(
-                                    imageVector = DshIcons.Check,
-                                    contentDescription = "Selected",
-                                    tint = scheme.primary
-                                )
-                            }
-                        } else null,
-                        showChevron = false,
-                        onClick = { onSelect(course) }
-                    )
                 }
             }
         }

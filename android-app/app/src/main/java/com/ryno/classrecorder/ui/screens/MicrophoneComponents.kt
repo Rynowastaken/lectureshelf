@@ -20,15 +20,15 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
@@ -38,10 +38,9 @@ import androidx.compose.ui.unit.dp
 import com.ryno.classrecorder.core.audio.ActiveMicState
 import com.ryno.classrecorder.core.audio.AudioInputCategory
 import com.ryno.classrecorder.core.audio.AudioInputDevice
-import com.ryno.classrecorder.core.audio.AudioInputSelection
+import com.ryno.classrecorder.core.audio.AudioInputMatcher
 import com.ryno.classrecorder.core.audio.MicFallbackReason
 import com.ryno.classrecorder.core.audio.MicUiSnapshot
-import com.ryno.classrecorder.service.AndroidAudioInputMonitor
 import com.ryno.classrecorder.ui.components.AppSheet
 import com.ryno.classrecorder.ui.components.DshIcons
 import com.ryno.classrecorder.ui.components.DshSecondaryButton
@@ -85,7 +84,8 @@ fun MicrophoneStatusChip(
     activeMicLabel: String?,
     isMicFallback: Boolean,
     onClick: (() -> Unit)?,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    isExternalActiveMic: Boolean? = null
 ) {
     val scheme = MaterialTheme.colorScheme
     val dsh = ClassRecorderTheme.dshColors
@@ -93,11 +93,11 @@ fun MicrophoneStatusChip(
 
     val idleFallback = !isRecording && micState.activeState is ActiveMicState.FallbackToDefault
     val showWarn = (isRecording && isMicFallback) || idleFallback
+    val warnFg = if (isDark) dsh.onWarningContainer else dsh.warning
 
     val pillBg = when {
         showWarn -> dsh.warning.copy(alpha = if (isDark) 0.20f else 0.12f)
-        isDark -> Color.White.copy(alpha = 0.075f)
-        else -> scheme.onSurface.copy(alpha = 0.055f)
+        else -> scheme.onSurface.copy(alpha = if (isDark) 0.085f else 0.055f)
     }
 
     val label = when {
@@ -121,8 +121,10 @@ fun MicrophoneStatusChip(
         else -> DshIcons.Mic
     }
 
-    val isExternalActiveRecording = isRecording && !isMicFallback &&
-        (micState.activeState as? ActiveMicState.PreferredActive)?.device?.category?.isExternal == true
+    val isExternalActiveRecording = isRecording && !isMicFallback && (
+        isExternalActiveMic
+            ?: ((micState.activeState as? ActiveMicState.PreferredActive)?.device?.category?.isExternal == true)
+    )
 
     val contentRow: @Composable () -> Unit = {
         Row(
@@ -142,20 +144,20 @@ fun MicrophoneStatusChip(
                     imageVector = leadingIcon,
                     contentDescription = null,
                     tint = scheme.onSurfaceVariant,
-                    modifier = Modifier.size(15.dp)
+                    modifier = Modifier.size(16.dp)
                 )
                 else -> Icon(
                     imageVector = DshIcons.Mic,
                     contentDescription = null,
                     tint = scheme.onSurfaceVariant,
-                    modifier = Modifier.size(15.dp)
+                    modifier = Modifier.size(16.dp)
                 )
             }
 
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelMedium,
-                color = if (showWarn) dsh.warning else scheme.onSurfaceVariant,
+                color = if (showWarn) warnFg else scheme.onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f, fill = false)
@@ -165,7 +167,7 @@ fun MicrophoneStatusChip(
                 Icon(
                     imageVector = DshIcons.ExpandMore,
                     contentDescription = null,
-                    tint = if (showWarn) dsh.warning else dsh.textTertiary,
+                    tint = if (showWarn) warnFg else dsh.textTertiary,
                     modifier = Modifier.size(16.dp)
                 )
             }
@@ -198,8 +200,7 @@ fun MicrophoneStatusChip(
 
 /**
  * Shared Mist Glass bottom sheet used by BOTH SettingsScreen and RecordScreen.
- * Registers a live AudioDeviceCallback while composed so plugging/unplugging devices
- * updates the list immediately without a manual refresh button.
+ * Triggers a device refresh on open and reflects live updates from the shared audio monitor.
  */
 @Composable
 fun MicrophonePickerSheet(
@@ -212,18 +213,12 @@ fun MicrophonePickerSheet(
     onRefreshDevices: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    val context = LocalContext.current
     val scheme = MaterialTheme.colorScheme
     val dsh = ClassRecorderTheme.dshColors
     val haptics = LocalHapticFeedback.current
 
-    DisposableEffect(context) {
-        onRefreshDevices()
-        val unregister = AndroidAudioInputMonitor.registerDeviceCallback(context) {
-            onRefreshDevices()
-        }
-        onDispose { unregister() }
-    }
+    val currentRefresh by rememberUpdatedState(onRefreshDevices)
+    LaunchedEffect(Unit) { currentRefresh() }
 
     val externalDevices = remember(state.availableDevices) {
         state.availableDevices.filter { it.category.isExternal }
@@ -231,13 +226,11 @@ fun MicrophonePickerSheet(
     val builtInDevices = remember(state.availableDevices) {
         state.availableDevices.filter { !it.category.isExternal }
     }
-    val defaultDeviceName = remember(state.availableDevices, state.activeState) {
-        when (val active = state.activeState) {
-            is ActiveMicState.SystemDefault -> active.predictedDevice?.displayName
-            is ActiveMicState.FallbackToDefault -> active.fallbackDevice?.displayName
-            is ActiveMicState.PreferredActive -> state.availableDevices
-                .firstOrNull { !it.category.isExternal }?.displayName
-        }
+    val defaultDeviceName = remember(state.availableDevices, state.hasBluetoothConnectPermission) {
+        AudioInputMatcher.predictSystemDefault(
+            state.availableDevices,
+            excludeBluetooth = !state.hasBluetoothConnectPermission
+        )?.displayName
     }
 
     val needsBluetoothPermissionPrompt =
@@ -252,11 +245,11 @@ fun MicrophonePickerSheet(
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
         ) {
-            // 1. Default / Automatic
+            // 1. Default · Automatic
             SheetGroup {
                 val isDefaultSelected = state.isDefaultSelected
                 ListPageRow(
-                    title = "Default (automatic)",
+                    title = "Default · Automatic",
                     subtitle = defaultDeviceName?.let { "Currently $it" }
                         ?: "System chooses best available input",
                     modifier = Modifier.semantics { selected = isDefaultSelected },
@@ -266,7 +259,8 @@ fun MicrophonePickerSheet(
                             Icon(
                                 imageVector = DshIcons.Check,
                                 contentDescription = "Selected",
-                                tint = scheme.primary
+                                tint = scheme.primary,
+                                modifier = Modifier.size(20.dp)
                             )
                         }
                     } else null,
@@ -308,7 +302,8 @@ fun MicrophonePickerSheet(
                                 Icon(
                                     imageVector = DshIcons.Check,
                                     contentDescription = "Selected",
-                                    tint = scheme.primary
+                                    tint = scheme.primary,
+                                    modifier = Modifier.size(20.dp)
                                 )
                             }
                         },
@@ -344,7 +339,8 @@ fun MicrophonePickerSheet(
                                     Icon(
                                         imageVector = DshIcons.Check,
                                         contentDescription = "Selected",
-                                        tint = scheme.primary
+                                        tint = scheme.primary,
+                                        modifier = Modifier.size(20.dp)
                                     )
                                 }
                             } else null,
@@ -378,7 +374,8 @@ fun MicrophonePickerSheet(
                                     Icon(
                                         imageVector = DshIcons.Check,
                                         contentDescription = "Selected",
-                                        tint = scheme.primary
+                                        tint = scheme.primary,
+                                        modifier = Modifier.size(20.dp)
                                     )
                                 }
                             } else null,
@@ -412,11 +409,11 @@ fun MicrophonePickerSheet(
                         trailing = {
                             DshSecondaryButton(
                                 label = "Allow",
-                                onClick = onRequestBluetoothPermission,
-                                minHeight = 36.dp
+                                onClick = onRequestBluetoothPermission
                             )
                         },
-                        showChevron = false
+                        showChevron = false,
+                        onClick = onRequestBluetoothPermission
                     )
                 }
             }

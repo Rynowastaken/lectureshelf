@@ -17,10 +17,12 @@ import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
@@ -81,6 +83,10 @@ fun AppPage(
     val backdropLayer = rememberGraphicsLayer()
     val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val contentBottom = WindowInsets.navigationBars
+        .union(WindowInsets.ime)
+        .asPaddingValues()
+        .calculateBottomPadding()
     val barHeight = 56.dp
     val topReserved = statusTop + barHeight
 
@@ -161,7 +167,7 @@ fun AppPage(
                     start = startInset,
                     end = endInset,
                     top = topReserved,
-                    bottom = navBottom + 44.dp
+                    bottom = contentBottom + 44.dp
                 )
             ) {
                 item(key = "__app_page_header__") {

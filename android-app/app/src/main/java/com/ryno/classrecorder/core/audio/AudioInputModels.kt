@@ -28,6 +28,16 @@ object AudioDeviceTypes {
 
     /** API level where TYPE_BLE_HEADSET and setCommunicationDevice were introduced (Android 12 / S). */
     const val API_ANDROID_12 = 31
+
+    /** Known microphone input types supported by LectureShelf's mic selector and persistence layer. */
+    val SUPPORTED_INPUT_TYPES: Set<Int> = setOf(
+        TYPE_BUILTIN_MIC,
+        TYPE_WIRED_HEADSET,
+        TYPE_USB_DEVICE,
+        TYPE_USB_HEADSET,
+        TYPE_BLUETOOTH_SCO,
+        TYPE_BLE_HEADSET
+    )
 }
 
 enum class AudioInputCategory(val sortOrder: Int) {
@@ -188,8 +198,17 @@ data class MicUiSnapshot(
     val savedUnavailableDescriptor: SavedMicDescriptor?
         get() = when (val sel = selection) {
             AudioInputSelection.Auto -> null
-            is AudioInputSelection.Specific ->
-                if (activeState is ActiveMicState.FallbackToDefault) sel.descriptor else null
+            is AudioInputSelection.Specific -> {
+                val active = activeState as? ActiveMicState.FallbackToDefault
+                if (active != null &&
+                    active.reason != MicFallbackReason.BLUETOOTH_PERMISSION_DENIED &&
+                    active.reason != MicFallbackReason.AMBIGUOUS_MATCH
+                ) {
+                    sel.descriptor
+                } else {
+                    null
+                }
+            }
         }
 
     val fallbackReason: MicFallbackReason?

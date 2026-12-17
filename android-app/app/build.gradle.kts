@@ -1,3 +1,4 @@
+import org.gradle.api.GradleException
 import java.io.File
 
 plugins {
@@ -5,6 +6,21 @@ plugins {
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
+
+val allowDebugSigning = (findProperty("allowDebugSigning") as? String)
+    ?.equals("true", ignoreCase = true) == true
+val includeX86_64 = (findProperty("includeX86_64") as? String)
+    ?.equals("true", ignoreCase = true) == true
+
+val keystorePath = System.getenv("KEYSTORE_PATH")
+val keystorePassword = System.getenv("KEYSTORE_PASSWORD")
+val keyAliasValue = System.getenv("KEY_ALIAS")
+val keyPasswordValue = System.getenv("KEY_PASSWORD")
+val hasCompleteSigningConfig = !keystorePath.isNullOrBlank() &&
+    !keystorePassword.isNullOrBlank() &&
+    !keyAliasValue.isNullOrBlank() &&
+    !keyPasswordValue.isNullOrBlank() &&
+    File(keystorePath).isFile
 
 android {
     namespace = "com.ryno.classrecorder"
@@ -23,13 +39,12 @@ android {
     }
 
     signingConfigs {
-        val keystorePath = System.getenv("KEYSTORE_PATH")
-        if (!keystorePath.isNullOrBlank() && File(keystorePath).exists()) {
+        if (hasCompleteSigningConfig) {
             create("release") {
-                storeFile = File(keystorePath)
-                storePassword = System.getenv("KEYSTORE_PASSWORD").orEmpty()
-                keyAlias = System.getenv("KEY_ALIAS").orEmpty()
-                keyPassword = System.getenv("KEY_PASSWORD").orEmpty()
+                storeFile = File(keystorePath!!)
+                storePassword = keystorePassword!!
+                keyAlias = keyAliasValue!!
+                keyPassword = keyPasswordValue!!
             }
         }
     }
@@ -49,6 +64,11 @@ android {
     }
 
     buildTypes {
+        debug {
+            ndk {
+                abiFilters += "x86_64"
+            }
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true
@@ -56,8 +76,13 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            if (includeX86_64) {
+                ndk {
+                    abiFilters += "x86_64"
+                }
+            }
             signingConfig = signingConfigs.findByName("release")
-                ?: signingConfigs.getByName("debug")
+                ?: if (allowDebugSigning) signingConfigs.getByName("debug") else null
         }
     }
 
@@ -83,12 +108,37 @@ android {
         resources {
             excludes += setOf(
                 "META-INF/*.version",
-                "META-INF/LICENSE*",
-                "META-INF/NOTICE*",
                 "DebugProbesKt.bin",
                 "kotlin-tooling-metadata.json"
             )
+            pickFirsts += setOf(
+                "META-INF/LICENSE*",
+                "META-INF/NOTICE*"
+            )
         }
+    }
+}
+
+gradle.taskGraph.whenReady {
+    val runningReleaseTask = allTasks.any { task ->
+        task.project == project && task.name.contains("Release", ignoreCase = true)
+    }
+    if (runningReleaseTask && !hasCompleteSigningConfig && !allowDebugSigning) {
+        val missing = buildList {
+            if (keystorePath.isNullOrBlank()) {
+                add("KEYSTORE_PATH")
+            } else if (!File(keystorePath).isFile) {
+                add("KEYSTORE_PATH (file not found: $keystorePath)")
+            }
+            if (keystorePassword.isNullOrBlank()) add("KEYSTORE_PASSWORD")
+            if (keyAliasValue.isNullOrBlank()) add("KEY_ALIAS")
+            if (keyPasswordValue.isNullOrBlank()) add("KEY_PASSWORD")
+        }
+        throw GradleException(
+            "Release build requires complete signing configuration (${missing.joinToString(", ")}). " +
+                "Set KEYSTORE_PATH, KEYSTORE_PASSWORD, KEY_ALIAS, and KEY_PASSWORD, " +
+                "or pass -PallowDebugSigning=true for a locally debug-signed release build."
+        )
     }
 }
 

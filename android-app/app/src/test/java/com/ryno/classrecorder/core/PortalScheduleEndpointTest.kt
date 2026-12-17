@@ -32,6 +32,10 @@ class PortalScheduleEndpointTest {
             "https://team.cloudflareaccess.com/cdn-cgi/access/login/portal.example.com"
         ))
         assertNull(PortalScheduleEndpoint.accessHost("https://team.cloudflareaccess.com.evil.example/cdn-cgi/access/login"))
+        assertNull(PortalScheduleEndpoint.accessHost("https://a.b.cloudflareaccess.com/cdn-cgi/access/login"))
+        assertNull(PortalScheduleEndpoint.accessHost("https://sub.team.cloudflareaccess.com/cdn-cgi/access/login/portal.example.com"))
+        assertNull(PortalScheduleEndpoint.accessHost("https://.cloudflareaccess.com/cdn-cgi/access/login"))
+        assertNull(PortalScheduleEndpoint.accessHost("https://cloudflareaccess.com/cdn-cgi/access/login"))
         assertNull(PortalScheduleEndpoint.accessHost("http://team.cloudflareaccess.com/cdn-cgi/access/login"))
         assertNull(PortalScheduleEndpoint.accessHost("https://team.cloudflareaccess.com/somewhere-else"))
     }

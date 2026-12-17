@@ -109,6 +109,14 @@ class BluetoothRoutingPolicyTest {
     }
 
     @Test
+    fun canEnterCommunicationModeBlocksActiveCallsAndRingtone() {
+        assertTrue(BluetoothRoutingPolicy.canEnterCommunicationMode(BluetoothRoutingPolicy.AUDIO_MODE_NORMAL))
+        assertTrue(BluetoothRoutingPolicy.canEnterCommunicationMode(BluetoothRoutingPolicy.AUDIO_MODE_IN_COMMUNICATION))
+        assertFalse(BluetoothRoutingPolicy.canEnterCommunicationMode(BluetoothRoutingPolicy.AUDIO_MODE_RINGTONE))
+        assertFalse(BluetoothRoutingPolicy.canEnterCommunicationMode(BluetoothRoutingPolicy.AUDIO_MODE_IN_CALL))
+    }
+
+    @Test
     fun cleanupTrackerIsIdempotentAndRespectsActiveCellularCalls() {
         val tracker = BtRoutingCleanupTracker()
 

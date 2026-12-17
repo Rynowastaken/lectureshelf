@@ -2,6 +2,7 @@ package com.ryno.classrecorder.core
 
 import android.content.Context
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Parcel
 import android.util.Log
 import rikka.shizuku.Shizuku
@@ -39,6 +40,10 @@ object PromotionGrant {
 
     /** Ask NotificationManagerService to treat our notifications as promotable. */
     fun request(context: Context, enable: Boolean): Boolean {
+        if (!hasPermission(context)) {
+            Log.i(TAG, "shizuku permission not granted")
+            return false
+        }
         if (!isShizukuReady()) {
             Log.i(TAG, "shizuku not ready")
             return false
@@ -53,10 +58,20 @@ object PromotionGrant {
                 }
             // getTransactionCode() reads the AIDL $Stub table, which HyperOS does
             // not expose for INotificationManager. Fall back to the code verified
-            // empirically on this build: 150 is the only transaction in 145..153
-            // that clears the interface-token check and reaches the attribution
-            // guard (see service-call reply comparison in the project notes).
-            val code = SystemServiceHelper.getTransactionCode(SERVICE, METHOD) ?: 150
+            // empirically on Xiaomi Android 16 (API 36) builds only; fail closed
+            // on other OS versions or OEMs.
+            val code = SystemServiceHelper.getTransactionCode(SERVICE, METHOD)
+                ?: if (Build.VERSION.SDK_INT == 36 &&
+                    Build.MANUFACTURER.equals("Xiaomi", ignoreCase = true)
+                ) {
+                    150
+                } else {
+                    Log.i(
+                        TAG,
+                        "transaction code unavailable on ${Build.MANUFACTURER} API ${Build.VERSION.SDK_INT}"
+                    )
+                    return false
+                }
             data.writeInterfaceToken(DESCRIPTOR)
             data.writeString(context.packageName)
             data.writeInt(context.applicationInfo.uid)

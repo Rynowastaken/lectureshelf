@@ -1,6 +1,25 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+WITH_X86_64=0
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --with-x86_64)
+            WITH_X86_64=1
+            shift
+            ;;
+        -h|--help)
+            echo "Usage: $0 [--with-x86_64]"
+            exit 0
+            ;;
+        *)
+            echo "Error: Unknown argument: $1" >&2
+            echo "Usage: $0 [--with-x86_64]" >&2
+            exit 1
+            ;;
+    esac
+done
+
 if [[ -d "${CARGO_HOME:-$HOME/.cargo}/bin" ]]; then
     export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 fi
@@ -21,11 +40,20 @@ resolve_ndk_dir() {
     fi
     local sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
     if [[ -n "$sdk_root" && -d "$sdk_root/ndk" ]]; then
-        local latest
-        latest="$(ls -1 "$sdk_root/ndk" | sort -V | tail -n 1)"
-        if [[ -n "$latest" && -d "$sdk_root/ndk/$latest" ]]; then
-            echo "$sdk_root/ndk/$latest"
-            return
+        local candidate
+        local -a ndk_dirs=()
+        for candidate in "$sdk_root"/ndk/[0-9]*; do
+            if [[ -d "$candidate" ]]; then
+                ndk_dirs+=("$(basename "$candidate")")
+            fi
+        done
+        if [[ ${#ndk_dirs[@]} -gt 0 ]]; then
+            local latest
+            latest="$(printf '%s\n' "${ndk_dirs[@]}" | sort -V | tail -n 1)"
+            if [[ -n "$latest" && -d "$sdk_root/ndk/$latest" ]]; then
+                echo "$sdk_root/ndk/$latest"
+                return
+            fi
         fi
     fi
     echo "Error: Could not locate Android NDK. Set ANDROID_NDK_HOME or ANDROID_HOME." >&2
@@ -63,18 +91,25 @@ build_abi() {
     local rust_target="$1"
     local android_abi="$2"
     local clang_triple="$3"
+    local clang_bin="$TOOLCHAIN_BIN/${clang_triple}${API_LEVEL}-clang"
     local env_prefix env_lower
+
+    if [[ ! -x "$clang_bin" ]]; then
+        echo "Error: Expected NDK clang binary not found or not executable: $clang_bin" >&2
+        exit 1
+    fi
+
     env_prefix="$(echo "$rust_target" | tr '[:lower:]-' '[:upper:]_')"
     env_lower="$(echo "$rust_target" | tr '-' '_')"
 
     echo "==> Building $rust_target ($android_abi) with NDK $(basename "$NDK_DIR")"
     env \
-        "CC_${env_lower}=$TOOLCHAIN_BIN/${clang_triple}${API_LEVEL}-clang" \
+        "CC_${env_lower}=$clang_bin" \
         "CXX_${env_lower}=$TOOLCHAIN_BIN/${clang_triple}${API_LEVEL}-clang++" \
         "AR_${env_lower}=$TOOLCHAIN_BIN/llvm-ar" \
-        "CARGO_TARGET_${env_prefix}_LINKER=$TOOLCHAIN_BIN/${clang_triple}${API_LEVEL}-clang" \
+        "CARGO_TARGET_${env_prefix}_LINKER=$clang_bin" \
         "CARGO_TARGET_${env_prefix}_AR=$TOOLCHAIN_BIN/llvm-ar" \
-        cargo build --manifest-path "$RUST_DIR/Cargo.toml" --target "$rust_target" --release
+        cargo build --locked --manifest-path "$RUST_DIR/Cargo.toml" --target "$rust_target" --release
 
     mkdir -p "$JNILIBS_DIR/$android_abi"
     cp "$RUST_DIR/target/$rust_target/release/libclass_recorder_core.so" \
@@ -89,6 +124,6 @@ build_abi() {
 
 build_abi "aarch64-linux-android" "arm64-v8a" "aarch64-linux-android"
 
-if [[ "${1:-}" == "--with-x86_64" ]]; then
+if [[ "$WITH_X86_64" -eq 1 ]]; then
     build_abi "x86_64-linux-android" "x86_64" "x86_64-linux-android"
 fi

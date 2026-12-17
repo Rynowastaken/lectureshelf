@@ -1,5 +1,7 @@
 package com.ryno.classrecorder.core.audio
 
+import java.util.Locale
+
 /**
  * Pure-Kotlin serialization for [AudioInputSelection] backed by a key-value map
  * (SharedPreferences in production, plain Map in unit tests).
@@ -33,7 +35,17 @@ object MicrophonePreferencesSerializer {
     }
 
     fun parseFromMap(values: Map<String, Any?>): AudioInputSelection {
-        val mode = (values[KEY_MODE] as? String)?.trim()?.uppercase()
+        val schemaVersion = when (val rawVersion = values[KEY_SCHEMA_VERSION]) {
+            is Int -> rawVersion
+            is Number -> rawVersion.toInt()
+            is String -> rawVersion.toIntOrNull()
+            else -> null
+        }
+        if (schemaVersion != CURRENT_SCHEMA_VERSION) {
+            return AudioInputSelection.Auto
+        }
+
+        val mode = (values[KEY_MODE] as? String)?.trim()?.uppercase(Locale.ROOT)
         if (mode != MODE_SPECIFIC) return AudioInputSelection.Auto
 
         val deviceType = when (val rawType = values[KEY_DEVICE_TYPE]) {
@@ -42,7 +54,7 @@ object MicrophonePreferencesSerializer {
             is String -> rawType.toIntOrNull() ?: AudioDeviceTypes.TYPE_UNKNOWN
             else -> AudioDeviceTypes.TYPE_UNKNOWN
         }
-        if (deviceType <= AudioDeviceTypes.TYPE_UNKNOWN) {
+        if (deviceType !in AudioDeviceTypes.SUPPORTED_INPUT_TYPES) {
             return AudioInputSelection.Auto
         }
 

@@ -2,6 +2,7 @@ package com.ryno.classrecorder.core
 
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -122,5 +123,23 @@ class RecordingExporterTest {
         assertArrayEquals(rawM4a, exported)
         // Must NOT start with ZIP local file header PK\x03\x04
         assertTrue(!(exported[0] == 0x50.toByte() && exported[1] == 0x4B.toByte()))
+    }
+
+    @Test
+    fun isPathWithinAllowedRootsAllowsNestedAndRejectsTraversalAndSiblingPrefix() {
+        val filesDir = tempFolder.newFolder("files")
+        val externalDir = tempFolder.newFolder("ext_files")
+        val siblingPrefixDir = tempFolder.newFolder("files_evil")
+        val allowedRoots = listOf(filesDir, externalDir)
+
+        val nestedInternal = File(filesDir, "Recordings/econ.m4a")
+        val nestedExternal = File(externalDir, "Recordings/math.m4a")
+        val traversal = File(filesDir, "../files_evil/secret.m4a")
+        val sibling = File(siblingPrefixDir, "secret.m4a")
+
+        assertTrue(RecordingExporter.isPathWithinAllowedRoots(nestedInternal, allowedRoots))
+        assertTrue(RecordingExporter.isPathWithinAllowedRoots(nestedExternal, allowedRoots))
+        assertFalse(RecordingExporter.isPathWithinAllowedRoots(traversal, allowedRoots))
+        assertFalse(RecordingExporter.isPathWithinAllowedRoots(sibling, allowedRoots))
     }
 }

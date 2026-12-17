@@ -1,9 +1,10 @@
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use chrono::Local;
 use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
-use jni::sys::{jint, jlong, jstring};
+use jni::sys::{jboolean, jint, jlong, jstring};
 use jni::{JNIEnv, JavaVM};
 use serde_json::{json, Value};
 
@@ -24,6 +25,13 @@ struct CoreContext {
 }
 
 static CORE: OnceLock<CoreContext> = OnceLock::new();
+static INIT_LOCK: Mutex<()> = Mutex::new(());
+
+fn clear_exception_if_any(env: &mut JNIEnv) {
+    if matches!(env.exception_check(), Ok(true)) {
+        let _ = env.exception_clear();
+    }
+}
 
 struct JniRecordingController;
 
@@ -34,11 +42,15 @@ impl JniRecordingController {
             .jvm
             .attach_current_thread()
             .map_err(|e| format!("Failed to attach JVM thread: {e}"))?;
-        let res = match arg {
+        let call_res = match arg {
             Some(s) => {
-                let j_arg = env
-                    .new_string(s)
-                    .map_err(|e| format!("JNI new_string failed: {e}"))?;
+                let j_arg = match env.new_string(s) {
+                    Ok(js) => js,
+                    Err(e) => {
+                        clear_exception_if_any(&mut env);
+                        return Err(format!("JNI new_string failed: {e}"));
+                    }
+                };
                 env.call_method(
                     ctx.bridge_ref.as_obj(),
                     method,
@@ -52,14 +64,36 @@ impl JniRecordingController {
                 "()Ljava/lang/String;",
                 &[],
             ),
+        };
+        let res = match call_res {
+            Ok(v) => v,
+            Err(e) => {
+                clear_exception_if_any(&mut env);
+                return Err(format!("JNI {method} call failed: {e}"));
+            }
+        };
+        if matches!(env.exception_check(), Ok(true)) {
+            let _ = env.exception_clear();
+            return Err(format!("JNI {method} threw an exception"));
         }
-        .map_err(|e| format!("JNI {method} call failed: {e}"))?;
 
-        let res_obj = res.l().map_err(|e| format!("JNI return type error: {e}"))?;
-        let res_str: String = env
-            .get_string(&JString::from(res_obj))
-            .map_err(|e| format!("JNI get_string failed: {e}"))?
-            .into();
+        let res_obj = match res.l() {
+            Ok(o) => o,
+            Err(e) => {
+                clear_exception_if_any(&mut env);
+                return Err(format!("JNI return type error: {e}"));
+            }
+        };
+        if res_obj.is_null() {
+            return Err(format!("JNI {method} returned null"));
+        }
+        let res_str: String = match env.get_string(&JString::from(res_obj)) {
+            Ok(s) => s.into(),
+            Err(e) => {
+                clear_exception_if_any(&mut env);
+                return Err(format!("JNI get_string failed: {e}"));
+            }
+        };
         let val: Value = serde_json::from_str(&res_str)
             .map_err(|e| format!("Invalid JSON from RecordingBridge: {e}"))?;
         if let Some(err) = val.get("error").and_then(|v| v.as_str()) {
@@ -81,15 +115,28 @@ impl RecordingController for JniRecordingController {
 }
 
 fn jstr(env: &mut JNIEnv, s: JString) -> String {
-    env.get_string(&s).map(String::from).unwrap_or_default()
+    if s.is_null() {
+        return String::new();
+    }
+    match env.get_string(&s) {
+        Ok(java_str) => String::from(java_str),
+        Err(_) => {
+            clear_exception_if_any(env);
+            String::new()
+        }
+    }
 }
 
 fn return_json(env: &mut JNIEnv, val: Value) -> jstring {
     let s = serde_json::to_string(&val)
         .unwrap_or_else(|_| r#"{"ok":false,"error":"serialize"}"#.to_string());
-    env.new_string(s)
-        .map(|js| js.into_raw())
-        .unwrap_or(std::ptr::null_mut())
+    match env.new_string(s) {
+        Ok(js) => js.into_raw(),
+        Err(_) => {
+            clear_exception_if_any(env);
+            std::ptr::null_mut()
+        }
+    }
 }
 
 fn ok_json(data: Value) -> Value {
@@ -98,6 +145,10 @@ fn ok_json(data: Value) -> Value {
 
 fn err_json(msg: impl Into<String>) -> Value {
     json!({ "ok": false, "error": msg.into() })
+}
+
+fn jni_guard_string(f: impl FnOnce() -> jstring) -> jstring {
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or(std::ptr::null_mut())
 }
 
 fn with_core(env: &mut JNIEnv, f: impl FnOnce(&CoreContext, &mut JNIEnv) -> Value) -> jstring {
@@ -116,46 +167,71 @@ pub extern "system" fn Java_com_ryno_classrecorder_core_RustCore_initCore(
     recordings_dir: JString,
     bridge: JObject,
 ) -> jstring {
-    if CORE.get().is_some() {
-        return return_json(&mut env, ok_json(json!({ "alreadyInitialized": true })));
-    }
-    let files_path = PathBuf::from(jstr(&mut env, files_dir));
-    let rec_path = PathBuf::from(jstr(&mut env, recordings_dir));
-    if let Err(e) = std::fs::create_dir_all(&rec_path) {
-        return return_json(&mut env, err_json(format!("Cannot create recordings dir: {e}")));
-    }
-    let db_path = files_path.join("class_recorder.db");
-    let storage = match Storage::open(&db_path) {
-        Ok(s) => Arc::new(s),
-        Err(e) => return return_json(&mut env, err_json(e)),
-    };
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(e) => return return_json(&mut env, err_json(format!("Tokio runtime error: {e}"))),
-    };
-    let jvm = match env.get_java_vm() {
-        Ok(vm) => vm,
-        Err(e) => return return_json(&mut env, err_json(format!("JavaVM error: {e}"))),
-    };
-    let bridge_ref = match env.new_global_ref(bridge) {
-        Ok(r) => r,
-        Err(e) => return return_json(&mut env, err_json(format!("GlobalRef error: {e}"))),
-    };
+    jni_guard_string(move || {
+        let _init_guard = INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if CORE.get().is_some() {
+            return return_json(&mut env, ok_json(json!({ "alreadyInitialized": true })));
+        }
+        if bridge.is_null() {
+            return return_json(&mut env, err_json("RecordingBridge cannot be null"));
+        }
+        let files_str = jstr(&mut env, files_dir);
+        let rec_str = jstr(&mut env, recordings_dir);
+        if files_str.trim().is_empty() || rec_str.trim().is_empty() {
+            return return_json(
+                &mut env,
+                err_json("filesDir and recordingsDir cannot be empty"),
+            );
+        }
+        let files_path = PathBuf::from(files_str.trim());
+        let rec_path = PathBuf::from(rec_str.trim());
+        if let Err(e) = std::fs::create_dir_all(&rec_path) {
+            return return_json(
+                &mut env,
+                err_json(format!("Cannot create recordings dir: {e}")),
+            );
+        }
+        let db_path = files_path.join("class_recorder.db");
+        let storage = match Storage::open(&db_path, rec_path.clone()) {
+            Ok(s) => Arc::new(s),
+            Err(e) => return return_json(&mut env, err_json(e)),
+        };
+        let runtime = match tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt,
+            Err(e) => {
+                return return_json(&mut env, err_json(format!("Tokio runtime error: {e}")));
+            }
+        };
+        let jvm = match env.get_java_vm() {
+            Ok(vm) => vm,
+            Err(e) => {
+                clear_exception_if_any(&mut env);
+                return return_json(&mut env, err_json(format!("JavaVM error: {e}")));
+            }
+        };
+        let bridge_ref = match env.new_global_ref(bridge) {
+            Ok(r) => r,
+            Err(e) => {
+                clear_exception_if_any(&mut env);
+                return return_json(&mut env, err_json(format!("GlobalRef error: {e}")));
+            }
+        };
 
-    let _ = CORE.set(CoreContext {
-        runtime,
-        storage,
-        recordings_dir: rec_path,
-        jvm,
-        bridge_ref,
-        mcp_handle: Mutex::new(None),
-    });
+        let _ = CORE.set(CoreContext {
+            runtime,
+            storage,
+            recordings_dir: rec_path,
+            jvm,
+            bridge_ref,
+            mcp_handle: Mutex::new(None),
+        });
 
-    return_json(&mut env, ok_json(json!({ "initialized": true })))
+        return_json(&mut env, ok_json(json!({ "initialized": true })))
+    })
 }
 
 #[no_mangle]
@@ -163,9 +239,12 @@ pub extern "system" fn Java_com_ryno_classrecorder_core_RustCore_getDataVersion(
     _env: JNIEnv,
     _class: JClass,
 ) -> jlong {
-    CORE.get()
-        .map(|ctx| ctx.storage.data_version() as jlong)
-        .unwrap_or(0)
+    catch_unwind(AssertUnwindSafe(|| {
+        CORE.get()
+            .map(|ctx| ctx.storage.data_version() as jlong)
+            .unwrap_or(0)
+    }))
+    .unwrap_or(0)
 }
 
 #[no_mangle]
@@ -174,9 +253,11 @@ pub extern "system" fn Java_com_ryno_classrecorder_core_RustCore_syncSchedule(
     _class: JClass,
     source_url: JString,
 ) -> jstring {
-    with_core(&mut env, |ctx, env| {
-        let url = jstr(env, source_url);
-        save_schedule_result(&ctx.storage, ctx.runtime.block_on(fetch_schedule(&url)))
+    jni_guard_string(move || {
+        with_core(&mut env, |ctx, env| {
+            let url = jstr(env, source_url);
+            save_schedule_result(&ctx.storage, ctx.runtime.block_on(fetch_schedule(&url)))
+        })
     })
 }
 
@@ -187,10 +268,12 @@ pub extern "system" fn Java_com_ryno_classrecorder_core_RustCore_importScheduleJ
     raw: JString,
     source_url: JString,
 ) -> jstring {
-    with_core(&mut env, |ctx, env| {
-        let raw = jstr(env, raw);
-        let source_url = jstr(env, source_url);
-        save_schedule_result(&ctx.storage, parse_schedule_json(&raw, &source_url))
+    jni_guard_string(move || {
+        with_core(&mut env, |ctx, env| {
+            let raw = jstr(env, raw);
+            let source_url = jstr(env, source_url);
+            save_schedule_result(&ctx.storage, parse_schedule_json(&raw, &source_url))
+        })
     })
 }
 
@@ -209,9 +292,11 @@ pub extern "system" fn Java_com_ryno_classrecorder_core_RustCore_getScheduleJson
     mut env: JNIEnv,
     _class: JClass,
 ) -> jstring {
-    with_core(&mut env, |ctx, _| match ctx.storage.load_schedule() {
-        Ok(sched) => ok_json(serde_json::to_value(sched).unwrap_or(Value::Null)),
-        Err(e) => err_json(e),
+    jni_guard_string(move || {
+        with_core(&mut env, |ctx, _| match ctx.storage.load_schedule() {
+            Ok(sched) => ok_json(serde_json::to_value(sched).unwrap_or(Value::Null)),
+            Err(e) => err_json(e),
+        })
     })
 }
 
@@ -220,13 +305,15 @@ pub extern "system" fn Java_com_ryno_classrecorder_core_RustCore_getCurrentClass
     mut env: JNIEnv,
     _class: JClass,
 ) -> jstring {
-    with_core(&mut env, |ctx, _| match ctx.storage.load_schedule() {
-        Ok(Some(sched)) => {
-            let matched = match_current_class(&sched, Local::now().naive_local(), 15);
-            ok_json(serde_json::to_value(matched).unwrap_or(Value::Null))
-        }
-        Ok(None) => ok_json(Value::Null),
-        Err(e) => err_json(e),
+    jni_guard_string(move || {
+        with_core(&mut env, |ctx, _| match ctx.storage.load_schedule() {
+            Ok(Some(sched)) => {
+                let matched = match_current_class(&sched, Local::now().naive_local(), 15);
+                ok_json(serde_json::to_value(matched).unwrap_or(Value::Null))
+            }
+            Ok(None) => ok_json(Value::Null),
+            Err(e) => err_json(e),
+        })
     })
 }
 
@@ -236,89 +323,97 @@ pub extern "system" fn Java_com_ryno_classrecorder_core_RustCore_prepareRecordin
     _class: JClass,
     course_override_json: JString,
 ) -> jstring {
-    with_core(&mut env, |ctx, env| {
-        let raw_override = jstr(env, course_override_json);
-        let override_val: Value = serde_json::from_str(&raw_override).unwrap_or(Value::Null);
+    jni_guard_string(move || {
+        with_core(&mut env, |ctx, env| {
+            let raw_override = jstr(env, course_override_json);
+            let override_val: Value = serde_json::from_str(&raw_override).unwrap_or(Value::Null);
 
-        let now_local = Local::now().naive_local();
-        let matched: Option<CurrentClassMatch> = if let Some(name) = override_val
-            .get("courseName")
-            .or_else(|| override_val.get("course_name"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(CurrentClassMatch {
-                kind: MatchKind::Active,
-                slot: override_val
-                    .get("slot")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                time: String::new(),
-                weekday_index: 0,
-                course: CourseSlot {
-                    name: name.to_string(),
-                    teacher: override_val
-                        .get("teacher")
+            let now_local = Local::now().naive_local();
+            let matched: Option<CurrentClassMatch> = if let Some(name) = override_val
+                .get("courseName")
+                .or_else(|| override_val.get("course_name"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(CurrentClassMatch {
+                    kind: MatchKind::Active,
+                    slot: override_val
+                        .get("slot")
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_string(),
-                    room: override_val
-                        .get("room")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                    color: String::new(),
-                },
-            })
-        } else {
-            ctx.storage
-                .load_schedule()
-                .ok()
-                .flatten()
-                .and_then(|s| match_current_class(&s, now_local, 15))
-        };
+                    time: String::new(),
+                    weekday_index: 0,
+                    course: CourseSlot {
+                        name: name.to_string(),
+                        teacher: override_val
+                            .get("teacher")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        room: override_val
+                            .get("room")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        color: String::new(),
+                    },
+                })
+            } else {
+                ctx.storage
+                    .load_schedule()
+                    .ok()
+                    .flatten()
+                    .and_then(|s| match_current_class(&s, now_local, 15))
+            };
 
-        let course_name = matched
-            .as_ref()
-            .map(|m| m.course.name.clone())
-            .unwrap_or_else(|| "Uncategorized".to_string());
-        let lesson_number = ctx.storage.count_course_recordings(&course_name).unwrap_or(0) + 1;
-        let template = ctx.storage.get_setting("filename_template").ok().flatten();
-        let date_format = ctx.storage.get_setting("date_format").ok().flatten();
-        let path = build_recording_path_with_options(
-            &ctx.recordings_dir,
-            matched.as_ref(),
-            now_local,
-            template.as_deref(),
-            date_format.as_deref(),
-            lesson_number,
-        );
-        if let Some(parent) = path.parent() {
-            if let Err(e) = std::fs::create_dir_all(parent) {
-                return err_json(format!("Failed to create course folder: {e}"));
+            let course_name = matched
+                .as_ref()
+                .map(|m| m.course.name.clone())
+                .unwrap_or_else(|| "Uncategorized".to_string());
+            let lesson_number = ctx.storage.count_course_recordings(&course_name).unwrap_or(0) + 1;
+            let template = ctx.storage.get_setting("filename_template").ok().flatten();
+            let date_format = ctx.storage.get_setting("date_format").ok().flatten();
+            let path = build_recording_path_with_options(
+                &ctx.recordings_dir,
+                matched.as_ref(),
+                now_local,
+                template.as_deref(),
+                date_format.as_deref(),
+                lesson_number,
+            );
+            if let Some(parent) = path.parent() {
+                if let Err(e) = std::fs::create_dir_all(parent) {
+                    return err_json(format!("Failed to create course folder: {e}"));
+                }
             }
-        }
 
-        let rec = RecordingRecord {
-            id: uuid::Uuid::new_v4().to_string(),
-            file_path: path.to_string_lossy().to_string(),
-            course_name,
-            teacher: matched.as_ref().map(|m| m.course.teacher.clone()).unwrap_or_default(),
-            room: matched.as_ref().map(|m| m.course.room.clone()).unwrap_or_default(),
-            slot: matched.as_ref().map(|m| m.slot.clone()).unwrap_or_default(),
-            started_at: chrono::Utc::now().timestamp(),
-            duration_ms: 0,
-            status: "recording".to_string(),
-            notes: String::new(),
-            tags: vec![],
-        };
+            let rec = RecordingRecord {
+                id: uuid::Uuid::new_v4().to_string(),
+                file_path: path.to_string_lossy().to_string(),
+                course_name,
+                teacher: matched
+                    .as_ref()
+                    .map(|m| m.course.teacher.clone())
+                    .unwrap_or_default(),
+                room: matched
+                    .as_ref()
+                    .map(|m| m.course.room.clone())
+                    .unwrap_or_default(),
+                slot: matched.as_ref().map(|m| m.slot.clone()).unwrap_or_default(),
+                started_at: chrono::Utc::now().timestamp(),
+                duration_ms: 0,
+                status: "recording".to_string(),
+                notes: String::new(),
+                tags: vec![],
+            };
 
-        match ctx.storage.insert_recording(&rec) {
-            Ok(()) => ok_json(serde_json::to_value(rec).unwrap_or(Value::Null)),
-            Err(e) => err_json(e),
-        }
+            match ctx.storage.insert_recording(&rec) {
+                Ok(()) => ok_json(serde_json::to_value(rec).unwrap_or(Value::Null)),
+                Err(e) => err_json(e),
+            }
+        })
     })
 }
 
@@ -329,12 +424,14 @@ pub extern "system" fn Java_com_ryno_classrecorder_core_RustCore_completeRecordi
     id: JString,
     duration_ms: jlong,
 ) -> jstring {
-    with_core(&mut env, |ctx, env| {
-        let rec_id = jstr(env, id);
-        match ctx.storage.complete_recording(&rec_id, duration_ms) {
-            Ok(rec) => ok_json(serde_json::to_value(rec).unwrap_or(Value::Null)),
-            Err(e) => err_json(e),
-        }
+    jni_guard_string(move || {
+        with_core(&mut env, |ctx, env| {
+            let rec_id = jstr(env, id);
+            match ctx.storage.complete_recording(&rec_id, duration_ms) {
+                Ok(rec) => ok_json(serde_json::to_value(rec).unwrap_or(Value::Null)),
+                Err(e) => err_json(e),
+            }
+        })
     })
 }
 
@@ -344,13 +441,15 @@ pub extern "system" fn Java_com_ryno_classrecorder_core_RustCore_listRecordings(
     _class: JClass,
     course_filter: JString,
 ) -> jstring {
-    with_core(&mut env, |ctx, env| {
-        let filter = jstr(env, course_filter);
-        let filter_opt = (!filter.trim().is_empty()).then_some(filter.as_str());
-        match ctx.storage.list_recordings(filter_opt, 200) {
-            Ok(list) => ok_json(serde_json::to_value(list).unwrap_or(Value::Null)),
-            Err(e) => err_json(e),
-        }
+    jni_guard_string(move || {
+        with_core(&mut env, |ctx, env| {
+            let filter = jstr(env, course_filter);
+            let filter_opt = (!filter.trim().is_empty()).then_some(filter.as_str());
+            match ctx.storage.list_recordings(filter_opt, 200) {
+                Ok(list) => ok_json(serde_json::to_value(list).unwrap_or(Value::Null)),
+                Err(e) => err_json(e),
+            }
+        })
     })
 }
 
@@ -362,17 +461,27 @@ pub extern "system" fn Java_com_ryno_classrecorder_core_RustCore_updateRecording
     notes: JString,
     tags_json: JString,
 ) -> jstring {
-    with_core(&mut env, |ctx, env| {
-        let rec_id = jstr(env, id);
-        let notes_str = jstr(env, notes);
-        let tags_raw = jstr(env, tags_json);
-        let tags: Option<Vec<String>> = (!tags_raw.trim().is_empty())
-            .then(|| serde_json::from_str(&tags_raw).ok())
-            .flatten();
-        match ctx.storage.update_recording_notes(&rec_id, Some(&notes_str), tags) {
-            Ok(rec) => ok_json(serde_json::to_value(rec).unwrap_or(Value::Null)),
-            Err(e) => err_json(e),
-        }
+    jni_guard_string(move || {
+        with_core(&mut env, |ctx, env| {
+            let rec_id = jstr(env, id);
+            let notes_str = jstr(env, notes);
+            let tags_raw = jstr(env, tags_json);
+            let tags: Option<Vec<String>> = if tags_raw.trim().is_empty() {
+                None
+            } else {
+                match serde_json::from_str::<Vec<String>>(&tags_raw) {
+                    Ok(parsed) => Some(parsed),
+                    Err(e) => return err_json(format!("Invalid tags JSON: {e}")),
+                }
+            };
+            match ctx
+                .storage
+                .update_recording_notes(&rec_id, Some(&notes_str), tags)
+            {
+                Ok(rec) => ok_json(serde_json::to_value(rec).unwrap_or(Value::Null)),
+                Err(e) => err_json(e),
+            }
+        })
     })
 }
 
@@ -382,12 +491,14 @@ pub extern "system" fn Java_com_ryno_classrecorder_core_RustCore_deleteRecording
     _class: JClass,
     id: JString,
 ) -> jstring {
-    with_core(&mut env, |ctx, env| {
-        let rec_id = jstr(env, id);
-        match ctx.storage.delete_recording(&rec_id) {
-            Ok(()) => ok_json(json!({ "deleted": rec_id })),
-            Err(e) => err_json(e),
-        }
+    jni_guard_string(move || {
+        with_core(&mut env, |ctx, env| {
+            let rec_id = jstr(env, id);
+            match ctx.storage.delete_recording(&rec_id) {
+                Ok(()) => ok_json(json!({ "deleted": rec_id })),
+                Err(e) => err_json(e),
+            }
+        })
     })
 }
 
@@ -397,28 +508,44 @@ pub extern "system" fn Java_com_ryno_classrecorder_core_RustCore_startMcpServer(
     _class: JClass,
     port: jint,
     auth_token: JString,
+    allow_lan: jboolean,
 ) -> jstring {
-    with_core(&mut env, |ctx, env| {
-        let token = jstr(env, auth_token);
-        let mut guard = ctx.mcp_handle.lock().unwrap();
-        if let Some((ref mut existing, _)) = *guard {
-            existing.stop();
-            *guard = None;
-        }
-        let controller = Arc::new(JniRecordingController);
-        match ctx.runtime.block_on(McpServerHandle::start(
-            port as u16,
-            Some(token),
-            ctx.storage.clone(),
-            controller,
-        )) {
-            Ok((handle, state)) => {
-                let actual_port = handle.port;
-                *guard = Some((handle, state));
-                ok_json(json!({ "running": true, "port": actual_port }))
+    jni_guard_string(move || {
+        with_core(&mut env, |ctx, env| {
+            let Some(valid_port) = u16::try_from(port).ok().filter(|&p| p > 0) else {
+                return err_json("Invalid MCP port: must be between 1 and 65535");
+            };
+            let token = jstr(env, auth_token);
+            let existing = {
+                let mut guard = ctx.mcp_handle.lock().unwrap_or_else(|e| e.into_inner());
+                guard.take()
+            };
+            if let Some((mut old_handle, _)) = existing {
+                ctx.runtime.block_on(old_handle.stop_async());
             }
-            Err(e) => err_json(e),
-        }
+
+            let controller = Arc::new(JniRecordingController);
+            match ctx.runtime.block_on(McpServerHandle::start(
+                valid_port,
+                Some(token),
+                allow_lan != 0,
+                ctx.storage.clone(),
+                controller,
+            )) {
+                Ok((handle, state)) => {
+                    let actual_port = handle.port;
+                    let replaced = {
+                        let mut guard = ctx.mcp_handle.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.replace((handle, state))
+                    };
+                    if let Some((mut prev_handle, _)) = replaced {
+                        ctx.runtime.block_on(prev_handle.stop_async());
+                    }
+                    ok_json(json!({ "running": true, "port": actual_port }))
+                }
+                Err(e) => err_json(e),
+            }
+        })
     })
 }
 
@@ -427,11 +554,17 @@ pub extern "system" fn Java_com_ryno_classrecorder_core_RustCore_stopMcpServer(
     mut env: JNIEnv,
     _class: JClass,
 ) -> jstring {
-    with_core(&mut env, |ctx, _| {
-        if let Some((mut handle, _)) = ctx.mcp_handle.lock().unwrap().take() {
-            handle.stop();
-        }
-        ok_json(json!({ "running": false }))
+    jni_guard_string(move || {
+        with_core(&mut env, |ctx, _| {
+            let existing = {
+                let mut guard = ctx.mcp_handle.lock().unwrap_or_else(|e| e.into_inner());
+                guard.take()
+            };
+            if let Some((mut handle, _)) = existing {
+                ctx.runtime.block_on(handle.stop_async());
+            }
+            ok_json(json!({ "running": false }))
+        })
     })
 }
 
@@ -440,25 +573,32 @@ pub extern "system" fn Java_com_ryno_classrecorder_core_RustCore_getMcpStatus(
     mut env: JNIEnv,
     _class: JClass,
 ) -> jstring {
-    with_core(&mut env, |ctx, _| {
-        let guard = ctx.mcp_handle.lock().unwrap();
-        match &*guard {
-            Some((handle, state)) => {
-                let logs = ctx
-                    .runtime
-                    .block_on(async { state.request_log.lock().await.clone() });
-                ok_json(json!({
-                    "running": true,
-                    "port": handle.port,
-                    "recentCalls": logs
-                }))
+    jni_guard_string(move || {
+        with_core(&mut env, |ctx, _| {
+            let snapshot = {
+                let guard = ctx.mcp_handle.lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .as_ref()
+                    .map(|(handle, state)| (handle.port, state.clone()))
+            };
+            match snapshot {
+                Some((port, state)) => {
+                    let logs = ctx
+                        .runtime
+                        .block_on(async { state.request_log.lock().await.clone() });
+                    ok_json(json!({
+                        "running": true,
+                        "port": port,
+                        "recentCalls": logs
+                    }))
+                }
+                None => ok_json(json!({
+                    "running": false,
+                    "port": 8765,
+                    "recentCalls": []
+                })),
             }
-            None => ok_json(json!({
-                "running": false,
-                "port": 8765,
-                "recentCalls": []
-            })),
-        }
+        })
     })
 }
 
@@ -486,7 +626,7 @@ pub extern "system" fn Java_com_ryno_classrecorder_core_RustCore_setFilenameTemp
     _class: JClass,
     template: JString,
 ) -> jstring {
-    set_setting_jni(&mut env, "filename_template", "template", template)
+    jni_guard_string(move || set_setting_jni(&mut env, "filename_template", "template", template))
 }
 
 #[no_mangle]
@@ -494,7 +634,7 @@ pub extern "system" fn Java_com_ryno_classrecorder_core_RustCore_getFilenameTemp
     mut env: JNIEnv,
     _class: JClass,
 ) -> jstring {
-    get_setting_jni(&mut env, "filename_template", "template")
+    jni_guard_string(move || get_setting_jni(&mut env, "filename_template", "template"))
 }
 
 #[no_mangle]
@@ -503,7 +643,7 @@ pub extern "system" fn Java_com_ryno_classrecorder_core_RustCore_setDateFormat(
     _class: JClass,
     date_format: JString,
 ) -> jstring {
-    set_setting_jni(&mut env, "date_format", "dateFormat", date_format)
+    jni_guard_string(move || set_setting_jni(&mut env, "date_format", "dateFormat", date_format))
 }
 
 #[no_mangle]
@@ -511,5 +651,5 @@ pub extern "system" fn Java_com_ryno_classrecorder_core_RustCore_getDateFormat(
     mut env: JNIEnv,
     _class: JClass,
 ) -> jstring {
-    get_setting_jni(&mut env, "date_format", "dateFormat")
+    jni_guard_string(move || get_setting_jni(&mut env, "date_format", "dateFormat"))
 }

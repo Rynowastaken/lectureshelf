@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -17,13 +18,15 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -32,6 +35,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -45,15 +49,14 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.ryno.classrecorder.core.CourseSlot
 import com.ryno.classrecorder.core.PortalScheduleEndpoint
 import com.ryno.classrecorder.ui.MainUiState
@@ -78,6 +81,7 @@ import com.ryno.classrecorder.ui.theme.DshMotion
 import com.ryno.classrecorder.ui.theme.GlassTier
 import com.ryno.classrecorder.ui.theme.StatusTone
 import com.ryno.classrecorder.ui.theme.tabular
+import kotlinx.coroutines.delay
 import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.temporal.TemporalAdjusters
@@ -121,11 +125,25 @@ fun ScheduleScreen(
         label = "scheduleBottomVeil"
     )
 
-    val today = remember { LocalDate.now() }
+    var today by remember { mutableStateOf(LocalDate.now()) }
     val todayIndex = remember(today) { (today.dayOfWeek.value - 1).coerceIn(0, 6) }
     val monday = remember(today) { today.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY)) }
     var selectedDay by remember { mutableIntStateOf(todayIndex) }
     var showSourceSheet by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(60_000L)
+            val now = LocalDate.now()
+            if (now != today) {
+                val previousTodayIndex = (today.dayOfWeek.value - 1).coerceIn(0, 6)
+                today = now
+                if (selectedDay == previousTodayIndex) {
+                    selectedDay = (now.dayOfWeek.value - 1).coerceIn(0, 6)
+                }
+            }
+        }
+    }
 
     val schedule = ui.schedule
     val dayCoursesByIndex = remember(schedule, ui.currentClass, todayIndex) {
@@ -171,8 +189,8 @@ fun ScheduleScreen(
                 ScheduleHeaderBar(
                     schoolName = schedule?.schoolName?.ifBlank { "Class schedule" } ?: "Class schedule",
                     subtitle = when {
-                        ui.isSyncing -> "Syncing timetable…"
-                        schedule == null -> "Import your timetable"
+                        ui.isSyncing -> "Syncing schedule…"
+                        schedule == null -> "Import your schedule"
                         selectedDay == todayIndex -> if (todayCount == 1) "Today · 1 class" else "Today · $todayCount classes"
                         else -> "${FULL_DAYS[selectedDay]} · ${selectedPeriods.size} ${if (selectedPeriods.size == 1) "class" else "classes"}"
                     },
@@ -208,7 +226,7 @@ fun ScheduleScreen(
                         EmptyView(
                             icon = DshIcons.CalendarMonth,
                             title = "No schedule synced",
-                            message = "Sync a uni-campus or NUTC Portal timetable to tag your recordings automatically.",
+                            message = "Sync a uni-campus or NUTC ePortal schedule to tag your recordings automatically.",
                             actionLabel = "Sync schedule",
                             onAction = { showSourceSheet = true },
                             primaryAction = true
@@ -230,10 +248,10 @@ fun ScheduleScreen(
                     }
                 }
                 else -> {
-                    items(
+                    itemsIndexed(
                         items = selectedPeriods,
-                        key = { "${selectedDay}_${it.slot}_${it.course.name}" }
-                    ) { period ->
+                        key = { idx, it -> "${selectedDay}_${idx}_${it.slot}_${it.course.name}" }
+                    ) { _, period ->
                         PeriodClassCard(
                             period = period,
                             onRecord = { onRecordCourse(period.course, period.slot) }
@@ -311,7 +329,7 @@ private fun ScheduleHeaderBar(
         if (showRefresh) {
             GlassIconButton(
                 icon = DshIcons.Refresh,
-                contentDescription = "Refresh schedule",
+                contentDescription = if (isSyncing) "Syncing schedule" else "Refresh schedule",
                 onClick = onRefresh,
                 tier = GlassTier.Pill,
                 visualSize = 40.dp,
@@ -350,120 +368,131 @@ private fun WeekStripCard(
     GlassSurface(
         modifier = Modifier
             .fillMaxWidth()
-            .height(96.dp),
+            .heightIn(min = 96.dp),
         tier = GlassTier.Card,
         shape = AppShape.radiusLg,
         contentPadding = PaddingValues(4.dp)
     ) {
-        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
             val cellWidth = maxWidth / 7f
             val cellWidthPx = with(density) { cellWidth.toPx() }
 
             Box(
                 modifier = Modifier
-                    .offset {
-                        IntOffset(
-                            x = (animatedSlot * cellWidthPx).roundToInt(),
-                            y = 0
-                        )
-                    }
-                    .width(cellWidth)
-                    .fillMaxHeight()
-                    .clip(AppShape.radiusMd)
-                    .background(scheme.primary)
-            )
-
-            Row(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .selectableGroup()
+                    .fillMaxWidth()
+                    .heightIn(min = 88.dp)
+                    .height(IntrinsicSize.Min)
             ) {
-                for (dayIdx in 0..6) {
-                    val isSelected = dayIdx == selectedDay
-                    val isToday = dayIdx == todayIndex
-                    val dateNum = monday.plusDays(dayIdx.toLong()).dayOfMonth.toString()
-                    val dayClasses = dayCoursesByIndex.getOrElse(dayIdx) { emptyList() }
-
-                    val dayFg by animateColorAsState(
-                        targetValue = if (isSelected) scheme.onPrimary else scheme.onSurface,
-                        animationSpec = DshMotion.quickTween(reduced),
-                        label = "weekDayFg$dayIdx"
-                    )
-                    val subFg by animateColorAsState(
-                        targetValue = if (isSelected) {
-                            scheme.onPrimary.copy(alpha = 0.82f)
-                        } else {
-                            dsh.textTertiary
-                        },
-                        animationSpec = DshMotion.quickTween(reduced),
-                        label = "weekSubFg$dayIdx"
-                    )
-
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxHeight()
-                            .clip(AppShape.radiusMd)
-                            .selectable(
-                                selected = isSelected,
-                                role = Role.Tab,
-                                onClick = { onSelectDay(dayIdx) }
+                Box(
+                    modifier = Modifier
+                        .offset {
+                            IntOffset(
+                                x = (animatedSlot * cellWidthPx).roundToInt(),
+                                y = 0
                             )
-                            .padding(vertical = 8.dp, horizontal = 2.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                        }
+                        .width(cellWidth)
+                        .fillMaxHeight()
+                        .clip(AppShape.radiusMd)
+                        .background(scheme.primary)
+                )
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 88.dp)
+                        .selectableGroup()
+                ) {
+                    for (dayIdx in 0..6) {
+                        val isSelected = dayIdx == selectedDay
+                        val isToday = dayIdx == todayIndex
+                        val dateNum = monday.plusDays(dayIdx.toLong()).dayOfMonth.toString()
+                        val dayClasses = dayCoursesByIndex.getOrElse(dayIdx) { emptyList() }
+                        val dayDescription =
+                            "${FULL_DAYS[dayIdx]} $dateNum${if (isToday) ", Today" else ""}, " +
+                                "${dayClasses.size} ${if (dayClasses.size == 1) "class" else "classes"}"
+
+                        val dayFg by animateColorAsState(
+                            targetValue = if (isSelected) scheme.onPrimary else scheme.onSurface,
+                            animationSpec = DshMotion.quickTween(reduced),
+                            label = "weekDayFg$dayIdx"
+                        )
+                        val subFg by animateColorAsState(
+                            targetValue = if (isSelected) {
+                                scheme.onPrimary.copy(alpha = 0.82f)
+                            } else {
+                                dsh.textTertiary
+                            },
+                            animationSpec = DshMotion.quickTween(reduced),
+                            label = "weekSubFg$dayIdx"
+                        )
+
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
+                                .clip(AppShape.radiusMd)
+                                .semantics(mergeDescendants = true) {
+                                    contentDescription = dayDescription
+                                }
+                                .selectable(
+                                    selected = isSelected,
+                                    role = Role.Tab,
+                                    onClick = { onSelectDay(dayIdx) }
+                                )
+                                .padding(vertical = 8.dp, horizontal = 2.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.SpaceBetween
                         ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Text(
+                                    text = SHORT_DAYS[dayIdx],
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = subFg,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                                if (isToday) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(4.dp)
+                                            .clip(CircleShape)
+                                            .background(if (isSelected) scheme.onPrimary else scheme.primary)
+                                    )
+                                }
+                            }
+
                             Text(
-                                text = SHORT_DAYS[dayIdx],
-                                style = MaterialTheme.typography.labelSmall,
-                                color = subFg,
+                                text = dateNum,
+                                style = MaterialTheme.typography.titleLarge.tabular(),
+                                color = dayFg,
                                 maxLines = 1,
                                 softWrap = false
                             )
-                            if (isToday) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(4.dp)
-                                        .clip(CircleShape)
-                                        .background(if (isSelected) scheme.onPrimary else scheme.primary)
-                                )
-                            }
-                        }
 
-                        Text(
-                            text = dateNum,
-                            style = MaterialTheme.typography.titleMedium.copy(
-                                fontSize = 19.sp,
-                                fontWeight = FontWeight.SemiBold
-                            ).tabular(),
-                            color = dayFg,
-                            maxLines = 1,
-                            softWrap = false
-                        )
-
-                        Row(
-                            modifier = Modifier.height(6.dp),
-                            horizontalArrangement = Arrangement.spacedBy(2.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            dayClasses.take(5).forEach { p ->
-                                val pipColor = dsh.courseDot(
-                                    key = p.course.name,
-                                    onDarkSurface = ClassRecorderTheme.surfaces.darkTheme
-                                )
-                                Box(
-                                    modifier = Modifier
-                                        .size(width = 5.5.dp, height = 4.dp)
-                                        .clip(CircleShape)
-                                        .background(
-                                            if (isSelected) scheme.onPrimary.copy(alpha = 0.90f)
-                                            else pipColor
-                                        )
-                                )
+                            Row(
+                                modifier = Modifier.height(6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                dayClasses.take(5).forEach { p ->
+                                    val pipColor = dsh.courseDot(
+                                        key = p.course.name,
+                                        onDarkSurface = ClassRecorderTheme.surfaces.darkTheme
+                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .size(width = 5.5.dp, height = 4.dp)
+                                            .clip(CircleShape)
+                                            .background(
+                                                if (isSelected) scheme.onPrimary.copy(alpha = 0.90f)
+                                                else pipColor
+                                            )
+                                    )
+                                }
                             }
                         }
                     }
@@ -498,7 +527,7 @@ private fun PeriodClassCard(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(
-                modifier = Modifier.width(92.dp),
+                modifier = Modifier.widthIn(min = 92.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 Text(
@@ -647,7 +676,7 @@ private fun ScheduleSourceSheet(
                     )
                     Text(
                         text = if (portalEndpoint != null) {
-                            "NUTC Portal · ${portalEndpoint.host} (signs in if needed)"
+                            "NUTC ePortal · ${portalEndpoint.host} (signs in if needed)"
                         } else {
                             "uni-campus share link or code"
                         },
@@ -693,7 +722,7 @@ private fun ScheduleSourceSheet(
                     modifier = Modifier.fillMaxWidth()
                 )
                 DshSecondaryButton(
-                    label = "Import timetable JSON",
+                    label = "Import schedule JSON",
                     enabled = !isSyncing,
                     onClick = onImport,
                     modifier = Modifier.fillMaxWidth()

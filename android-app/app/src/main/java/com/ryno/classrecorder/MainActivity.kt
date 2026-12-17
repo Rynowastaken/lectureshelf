@@ -110,6 +110,9 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         installSplashExitAnimation(splashScreen)
         enableEdgeToEdge()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.isNavigationBarContrastEnforced = false
+        }
         setContent {
             val vm: MainViewModel = viewModel()
             val ui by vm.ui.collectAsStateWithLifecycle()
@@ -332,6 +335,8 @@ fun ClassRecorderApp(vm: MainViewModel = viewModel()) {
                                 }
                             },
                             onToggleMcp = vm::toggleMcpServer,
+                            onSetMcpAllowLan = vm::setMcpAllowLan,
+                            onRotateMcpToken = vm::rotateMcpToken,
                             onShowMessage = vm::showMessage,
                             topContentInset = topReserved,
                             onScrolledUnderChange = { pageScrollVeils[0] = it }
@@ -361,6 +366,7 @@ fun ClassRecorderApp(vm: MainViewModel = viewModel()) {
                             isActiveTab = pagerState.currentPage == 2 && !overlayOpen && !isRecording,
                             onToggleMcp = vm::toggleMcpServer,
                             onDeleteRecording = vm::deleteRecording,
+                            onDeleteRecordings = vm::deleteRecordings,
                             onCombineRecordings = vm::combineRecordings,
                             onPrepareExport = vm::prepareExport,
                             onExportToUri = vm::exportRecordings,
@@ -418,7 +424,11 @@ fun ClassRecorderApp(vm: MainViewModel = viewModel()) {
 
                         GlassIconButton(
                             icon = DshIcons.Settings,
-                            contentDescription = "Settings",
+                            contentDescription = when {
+                                ui.updateState.availableUpdate != null -> "Settings, update available"
+                                ui.mcpStatus.running -> "Settings, MCP server running"
+                                else -> "Settings"
+                            },
                             onClick = {
                                 vm.refreshLanIp()
                                 showSettings = true
@@ -472,30 +482,37 @@ fun ClassRecorderApp(vm: MainViewModel = viewModel()) {
                     onToggleMcp = vm::toggleMcpServer,
                     onCheckUpdates = { vm.checkForUpdates(manual = true) },
                     onInstallUpdate = vm::downloadAndInstallUpdate,
-                    onShowMessage = vm::showMessage
+                    onShowMessage = vm::showMessage,
+                    onSetMcpAllowLan = vm::setMcpAllowLan,
+                    onRotateMcpToken = vm::rotateMcpToken,
+                    onOpenPortalSignIn = { endpoint -> openPortalSync(endpoint.url) }
                 )
             }
 
-            SnackbarHost(
-                hostState = snackbarHostState,
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(
-                        start = AppSpace.gutter + startInset,
-                        end = AppSpace.gutter + endInset,
-                        bottom = navBottom + if (overlayOpen) 24.dp else 88.dp
-                    )
-            ) { data ->
-                GlassSurface(
-                    tier = GlassTier.Chrome,
-                    shape = AppShape.radiusLg,
-                    contentPadding = PaddingValues(horizontal = 18.dp, vertical = 12.dp)
-                ) {
-                    Text(
-                        text = data.visuals.message,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
+            CompositionLocalProvider(
+                LocalBackdropLayer provides if (!overlayOpen) rootBackdropLayer else null
+            ) {
+                SnackbarHost(
+                    hostState = snackbarHostState,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(
+                            start = AppSpace.gutter + startInset,
+                            end = AppSpace.gutter + endInset,
+                            bottom = navBottom + if (overlayOpen) 24.dp else 104.dp
+                        )
+                ) { data ->
+                    GlassSurface(
+                        tier = GlassTier.Chrome,
+                        shape = AppShape.radiusLg,
+                        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 12.dp)
+                    ) {
+                        Text(
+                            text = data.visuals.message,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
                 }
             }
         }

@@ -75,22 +75,25 @@ fun GlassIconButton(
     visualSize: Dp = 44.dp,
     iconSize: Dp = 20.dp,
     iconTint: Color = MaterialTheme.colorScheme.onSurface,
-    badgeTone: StatusTone? = null
+    badgeTone: StatusTone? = null,
+    enabled: Boolean = true
 ) {
     val scheme = MaterialTheme.colorScheme
     val reducedMotion = ClassRecorderTheme.reducedMotion
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
     val scale by animateFloatAsState(
-        targetValue = if (isPressed && !reducedMotion) DshMotion.PRESS_SCALE else 1f,
+        targetValue = if (enabled && isPressed && !reducedMotion) DshMotion.PRESS_SCALE else 1f,
         animationSpec = DshMotion.pressSpring(reducedMotion),
         label = "glassIconBtnScale"
     )
+    val contentAlpha = if (enabled) 1f else 0.38f
 
     Box(
         modifier = modifier
             .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
             .clickable(
+                enabled = enabled,
                 interactionSource = interactionSource,
                 indication = ripple(bounded = false, radius = visualSize / 2),
                 role = Role.Button,
@@ -109,6 +112,7 @@ fun GlassIconButton(
                 .graphicsLayer {
                     scaleX = scale
                     scaleY = scale
+                    alpha = contentAlpha
                 }
         ) {
             GlassSurface(
@@ -291,7 +295,7 @@ fun StatusChip(
 
     val boxMod = if (onClick != null) {
         modifier
-            .sizeIn(minHeight = 48.dp)
+            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
             .clip(CircleShape)
             .clickable(role = Role.Button, onClick = onClick)
     } else modifier

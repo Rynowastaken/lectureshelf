@@ -29,28 +29,34 @@ object RecordingMerger {
 
     fun mergeM4aFiles(inputs: List<File>, outputFile: File): Long {
         require(inputs.size >= 2) { "Select at least two recordings to combine" }
+        val canonicalOut = outputFile.canonicalFile
         for (file in inputs) {
             if (!file.exists() || file.length() <= 0L) {
                 throw IOException("Missing audio file: ${file.name}")
             }
+            require(file.canonicalFile != canonicalOut) {
+                "Output file cannot match an input file: ${file.name}"
+            }
         }
 
         outputFile.parentFile?.mkdirs()
-        val tmpFile = File(outputFile.parentFile, "${outputFile.name}.merge.tmp")
-        if (tmpFile.exists()) tmpFile.delete()
+        val tmpPrefix = "${outputFile.name}.".let { if (it.length >= 3) it else "${it}tmp" }
+        val tmpFile = File.createTempFile(tmpPrefix, ".merge.tmp", outputFile.parentFile)
 
         var muxer: MediaMuxer? = null
         var muxerStarted = false
+        var firstSpec: AudioTrackSpec? = null
 
         try {
-            val firstSpec = openAudioTrack(inputs[0])
-            var bufferSize = firstSpec.maxInputSize.coerceIn(64 * 1024, 1024 * 1024)
+            val openedFirst = openAudioTrack(inputs[0])
+            firstSpec = openedFirst
+            var bufferSize = openedFirst.maxInputSize.coerceIn(64 * 1024, 1024 * 1024)
             var buffer = ByteBuffer.allocateDirect(bufferSize)
             val bufferInfo = MediaCodec.BufferInfo()
-            val frameDurationUs = (1024L * 1_000_000L) / firstSpec.sampleRate.coerceAtLeast(8_000)
+            val frameDurationUs = (1024L * 1_000_000L) / openedFirst.sampleRate.coerceAtLeast(8_000)
 
             muxer = MediaMuxer(tmpFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-            val outTrackIndex = muxer.addTrack(firstSpec.format)
+            val outTrackIndex = muxer.addTrack(openedFirst.format)
             muxer.start()
             muxerStarted = true
 
@@ -58,15 +64,15 @@ object RecordingMerger {
             var lastWrittenPtsUs = 0L
 
             inputs.forEachIndexed { index, input ->
-                val spec = if (index == 0) firstSpec else openAudioTrack(input)
+                val spec = if (index == 0) openedFirst else openAudioTrack(input)
                 try {
                     if (index > 0) {
-                        if (spec.mime != firstSpec.mime ||
-                            spec.sampleRate != firstSpec.sampleRate ||
-                            spec.channelCount != firstSpec.channelCount
+                        if (spec.mime != openedFirst.mime ||
+                            spec.sampleRate != openedFirst.sampleRate ||
+                            spec.channelCount != openedFirst.channelCount
                         ) {
                             throw IllegalArgumentException(
-                                "Selected recordings use different audio formats (${firstSpec.sampleRate}Hz vs ${spec.sampleRate}Hz) and cannot be combined."
+                                "Selected recordings use different audio formats (${openedFirst.sampleRate}Hz vs ${spec.sampleRate}Hz) and cannot be combined."
                             )
                         }
                         if (spec.maxInputSize > bufferSize) {
@@ -95,6 +101,9 @@ object RecordingMerger {
                     }
                 } finally {
                     runCatching { spec.extractor.release() }
+                    if (index == 0) {
+                        firstSpec = null
+                    }
                 }
             }
 
@@ -107,10 +116,17 @@ object RecordingMerger {
             muxer.release()
             muxer = null
 
-            if (outputFile.exists()) outputFile.delete()
             if (!tmpFile.renameTo(outputFile)) {
-                tmpFile.copyTo(outputFile, overwrite = true)
-                tmpFile.delete()
+                if (outputFile.exists()) outputFile.delete()
+                if (!tmpFile.renameTo(outputFile)) {
+                    try {
+                        tmpFile.copyTo(outputFile, overwrite = true)
+                        tmpFile.delete()
+                    } catch (copyError: Throwable) {
+                        runCatching { outputFile.delete() }
+                        throw copyError
+                    }
+                }
             }
 
             return ((lastWrittenPtsUs + frameDurationUs) / 1000L).coerceAtLeast(1L)
@@ -121,6 +137,8 @@ object RecordingMerger {
             runCatching { muxer?.release() }
             runCatching { tmpFile.delete() }
             throw t
+        } finally {
+            runCatching { firstSpec?.extractor?.release() }
         }
     }
 

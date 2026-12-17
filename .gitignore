@@ -4,6 +4,7 @@ android-app/.kotlin/
 android-app/build/
 android-app/app/build/
 android-app/local.properties
+**/local.properties
 android-app/*.iml
 android-app/.idea/
 android-app/captures/
@@ -15,6 +16,19 @@ android-app/.cxx/
 *.dex
 *.keystore
 *.jks
+
+# Secrets, credentials & signing configs
+.env
+.env.*
+*.env
+*.pem
+*.key
+*.p12
+*.pfx
+keystore.properties
+signing.properties
+secrets.properties
+google-services.json
 
 # Compiled Rust outputs & machine-local Cargo NDK paths
 rust-core/target/

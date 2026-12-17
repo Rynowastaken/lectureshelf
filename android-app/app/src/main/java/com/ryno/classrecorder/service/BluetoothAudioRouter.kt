@@ -9,12 +9,16 @@ import android.media.AudioManager
 import android.os.Build
 import android.util.Log
 import androidx.annotation.RequiresApi
+import com.ryno.classrecorder.core.audio.AudioInputClassifier
 import com.ryno.classrecorder.core.audio.AudioInputDevice
 import com.ryno.classrecorder.core.audio.BluetoothRoutingPolicy
 import com.ryno.classrecorder.core.audio.BtRoutingCleanupTracker
 import com.ryno.classrecorder.core.audio.BtRoutingDecision
 import com.ryno.classrecorder.core.audio.BtTransportKind
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withTimeoutOrNull
 
 data class BtRouteAcquisitionResult(
@@ -38,6 +42,11 @@ class BluetoothAudioRouter(
     private val audioManager = appContext.getSystemService(AudioManager::class.java)
     private val lock = Any()
     private val cleanupTracker = BtRoutingCleanupTracker()
+
+    private var released = false
+    private var generation = 0L
+    private var disconnectCallbackArmed = false
+    private var pendingReady: CompletableDeferred<Boolean>? = null
 
     // API 31+
     private var commListener: AudioManager.OnCommunicationDeviceChangedListener? = null
@@ -89,7 +98,13 @@ class BluetoothAudioRouter(
         am: AudioManager,
         targetDevice: AudioInputDevice
     ): BtRouteAcquisitionResult {
+        val ready = CompletableDeferred<Boolean>()
         return try {
+            val currentMode = runCatching { am.mode }.getOrDefault(AudioManager.MODE_NORMAL)
+            if (!BluetoothRoutingPolicy.canEnterCommunicationMode(currentMode)) {
+                return BtRouteAcquisitionResult(active = false, fallbackReason = "Audio mode busy")
+            }
+
             val commCandidates = am.availableCommunicationDevices.filter {
                 it.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
                     it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
@@ -106,26 +121,64 @@ class BluetoothAudioRouter(
                 BtTransportKind.SCO
             }
 
-            val ready = CompletableDeferred<Boolean>()
+            var attemptGeneration = 0L
             val listener = AudioManager.OnCommunicationDeviceChangedListener { device ->
-                if (!ready.isCompleted) {
-                    if (device != null && (device.id == commTarget.id || device.type == commTarget.type)) {
-                        ready.complete(true)
+                var shouldNotifyDisconnect = false
+                synchronized(lock) {
+                    if (released || generation != attemptGeneration) return@synchronized
+                    if (!ready.isCompleted) {
+                        if (device != null && device.id == commTarget.id) {
+                            ready.complete(true)
+                        }
+                    } else if (
+                        disconnectCallbackArmed &&
+                        cleanupTracker.isActive &&
+                        (device == null || device.id != commTarget.id)
+                    ) {
+                        disconnectCallbackArmed = false
+                        shouldNotifyDisconnect = true
                     }
-                } else if (cleanupTracker.isActive && (device == null || device.type != commTarget.type)) {
-                    Log.w(TAG, "BT communication device dropped mid-recording (new=${device?.type})")
+                }
+                if (shouldNotifyDisconnect) {
+                    Log.w(TAG, "BT communication device dropped mid-recording (new=${device?.id}/${device?.type})")
                     release()
                     onUnexpectedDisconnect()
                 }
             }
 
+            val coroutineContext = currentCoroutineContext()
+            var accepted = false
+            var abortedReason: String? = null
             synchronized(lock) {
-                enterCommunicationModeLocked(am, commTarget.id)
+                if (released || !coroutineContext.isActive) {
+                    abortedReason = "Cancelled or released"
+                    return@synchronized
+                }
+                val modeNow = runCatching { am.mode }.getOrDefault(AudioManager.MODE_NORMAL)
+                if (!BluetoothRoutingPolicy.canEnterCommunicationMode(modeNow)) {
+                    abortedReason = "Audio mode busy"
+                    return@synchronized
+                }
+                commListener?.let { prior ->
+                    runCatching { am.removeOnCommunicationDeviceChangedListener(prior) }
+                    commListener = null
+                }
+                disconnectCallbackArmed = false
+                attemptGeneration = ++generation
+                pendingReady = ready
+                enterCommunicationModeLocked(am, commTarget.id, modeNow)
                 commListener = listener
                 am.addOnCommunicationDeviceChangedListener(appContext.mainExecutor, listener)
+                accepted = am.setCommunicationDevice(commTarget)
             }
 
-            val accepted = am.setCommunicationDevice(commTarget)
+            if (abortedReason != null) {
+                if (!coroutineContext.isActive) {
+                    throw CancellationException("Bluetooth route acquisition cancelled")
+                }
+                return BtRouteAcquisitionResult(active = false, fallbackReason = abortedReason)
+            }
+
             if (!accepted) {
                 release()
                 return BtRouteAcquisitionResult(
@@ -135,7 +188,7 @@ class BluetoothAudioRouter(
             }
 
             val currentComm = am.communicationDevice
-            if (currentComm != null && (currentComm.id == commTarget.id || currentComm.type == commTarget.type)) {
+            if (currentComm != null && currentComm.id == commTarget.id) {
                 ready.complete(true)
             }
 
@@ -148,12 +201,31 @@ class BluetoothAudioRouter(
                 )
             }
 
+            val armed = synchronized(lock) {
+                if (released || generation != attemptGeneration || !cleanupTracker.isActive) {
+                    false
+                } else {
+                    disconnectCallbackArmed = true
+                    true
+                }
+            }
+            if (!armed) {
+                release()
+                return BtRouteAcquisitionResult(
+                    active = false,
+                    fallbackReason = "Router released during handshake"
+                )
+            }
+
             val inputDevice = findMatchingInputDevice(am, commTarget, targetDevice)
             BtRouteAcquisitionResult(
                 active = true,
                 transport = transport,
                 preferredInputDevice = inputDevice
             )
+        } catch (e: CancellationException) {
+            release()
+            throw e
         } catch (e: SecurityException) {
             Log.w(TAG, "Bluetooth permission denied during API 31+ routing", e)
             release()
@@ -162,6 +234,12 @@ class BluetoothAudioRouter(
             Log.w(TAG, "API 31+ Bluetooth routing failed: ${e.message}")
             release()
             BtRouteAcquisitionResult(active = false, fallbackReason = e.message)
+        } finally {
+            synchronized(lock) {
+                if (pendingReady === ready) {
+                    pendingReady = null
+                }
+            }
         }
     }
 
@@ -170,18 +248,20 @@ class BluetoothAudioRouter(
         am: AudioManager,
         targetDevice: AudioInputDevice
     ): BtRouteAcquisitionResult {
+        val ready = CompletableDeferred<Boolean>()
         return try {
+            val currentMode = runCatching { am.mode }.getOrDefault(AudioManager.MODE_NORMAL)
+            if (!BluetoothRoutingPolicy.canEnterCommunicationMode(currentMode)) {
+                return BtRouteAcquisitionResult(active = false, fallbackReason = "Audio mode busy")
+            }
+
             val inputDevice = AndroidAudioInputMonitor.resolvePlatformInputDevice(appContext, targetDevice)
-                ?: am.getDevices(AudioManager.GET_DEVICES_INPUTS)
-                    .firstOrNull { it.isSource && it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
                 ?: return BtRouteAcquisitionResult(
                     active = false,
                     fallbackReason = "No SCO input device found"
                 )
 
-            val ready = CompletableDeferred<Boolean>()
-            scoConnectedOnce = false
-
+            var attemptGeneration = 0L
             val receiver = object : BroadcastReceiver() {
                 override fun onReceive(ctx: Context?, intent: Intent?) {
                     if (intent?.action != AudioManager.ACTION_SCO_AUDIO_STATE_UPDATED) return
@@ -191,17 +271,29 @@ class BluetoothAudioRouter(
                     )
                     when (state) {
                         AudioManager.SCO_AUDIO_STATE_CONNECTED -> {
-                            scoConnectedOnce = true
-                            if (!ready.isCompleted) ready.complete(true)
+                            synchronized(lock) {
+                                if (released || generation != attemptGeneration) return
+                                scoConnectedOnce = true
+                                if (!ready.isCompleted) ready.complete(true)
+                            }
                         }
                         AudioManager.SCO_AUDIO_STATE_ERROR -> {
-                            if (!ready.isCompleted) ready.complete(false)
+                            synchronized(lock) {
+                                if (released || generation != attemptGeneration) return
+                                if (!ready.isCompleted) ready.complete(false)
+                            }
                         }
                         AudioManager.SCO_AUDIO_STATE_DISCONNECTED -> {
                             if (isInitialStickyBroadcast) return
-                            if (!ready.isCompleted && scoConnectedOnce) {
-                                ready.complete(false)
-                            } else if (cleanupTracker.isActive && scoConnectedOnce) {
+                            var shouldNotifyDisconnect = false
+                            synchronized(lock) {
+                                if (released || generation != attemptGeneration) return
+                                if (disconnectCallbackArmed && cleanupTracker.isActive && scoConnectedOnce) {
+                                    disconnectCallbackArmed = false
+                                    shouldNotifyDisconnect = true
+                                }
+                            }
+                            if (shouldNotifyDisconnect) {
                                 Log.w(TAG, "Legacy SCO disconnected mid-recording")
                                 release()
                                 onUnexpectedDisconnect()
@@ -211,14 +303,39 @@ class BluetoothAudioRouter(
                 }
             }
 
+            val coroutineContext = currentCoroutineContext()
+            var abortedReason: String? = null
             synchronized(lock) {
-                enterCommunicationModeLocked(am, inputDevice.id)
+                if (released || !coroutineContext.isActive) {
+                    abortedReason = "Cancelled or released"
+                    return@synchronized
+                }
+                val modeNow = runCatching { am.mode }.getOrDefault(AudioManager.MODE_NORMAL)
+                if (!BluetoothRoutingPolicy.canEnterCommunicationMode(modeNow)) {
+                    abortedReason = "Audio mode busy"
+                    return@synchronized
+                }
+                scoReceiver?.let { prior ->
+                    runCatching { appContext.unregisterReceiver(prior) }
+                    scoReceiver = null
+                }
+                scoConnectedOnce = false
+                disconnectCallbackArmed = false
+                attemptGeneration = ++generation
+                pendingReady = ready
+                enterCommunicationModeLocked(am, inputDevice.id, modeNow)
                 scoReceiver = receiver
                 appContext.registerReceiver(receiver, IntentFilter(AudioManager.ACTION_SCO_AUDIO_STATE_UPDATED))
+                am.startBluetoothSco()
+                am.isBluetoothScoOn = true
             }
 
-            am.startBluetoothSco()
-            am.isBluetoothScoOn = true
+            if (abortedReason != null) {
+                if (!coroutineContext.isActive) {
+                    throw CancellationException("Bluetooth SCO acquisition cancelled")
+                }
+                return BtRouteAcquisitionResult(active = false, fallbackReason = abortedReason)
+            }
 
             val connected = withTimeoutOrNull(BT_HANDSHAKE_TIMEOUT_MS) { ready.await() } == true
             if (!connected) {
@@ -229,11 +346,30 @@ class BluetoothAudioRouter(
                 )
             }
 
+            val armed = synchronized(lock) {
+                if (released || generation != attemptGeneration || !cleanupTracker.isActive) {
+                    false
+                } else {
+                    disconnectCallbackArmed = true
+                    true
+                }
+            }
+            if (!armed) {
+                release()
+                return BtRouteAcquisitionResult(
+                    active = false,
+                    fallbackReason = "Router released during SCO handshake"
+                )
+            }
+
             BtRouteAcquisitionResult(
                 active = true,
                 transport = BtTransportKind.SCO,
                 preferredInputDevice = inputDevice
             )
+        } catch (e: CancellationException) {
+            release()
+            throw e
         } catch (e: SecurityException) {
             Log.w(TAG, "Bluetooth permission denied during legacy SCO routing", e)
             release()
@@ -242,6 +378,12 @@ class BluetoothAudioRouter(
             Log.w(TAG, "Legacy SCO routing failed: ${e.message}")
             release()
             BtRouteAcquisitionResult(active = false, fallbackReason = e.message)
+        } finally {
+            synchronized(lock) {
+                if (pendingReady === ready) {
+                    pendingReady = null
+                }
+            }
         }
     }
 
@@ -249,25 +391,24 @@ class BluetoothAudioRouter(
         candidates: List<AudioDeviceInfo>,
         target: AudioInputDevice
     ): AudioDeviceInfo? {
-        val targetAddr = target.descriptor.address
-        val targetProd = target.descriptor.productName
+        val targetAddr = AudioInputClassifier.normalizeAddress(target.descriptor.address)
+        val targetProd = AudioInputClassifier.normalizeProductName(target.descriptor.productName)
         return candidates.firstOrNull { it.id == target.id || it.id in target.aliasIds }
             ?: candidates.firstOrNull {
                 it.type == target.deviceType &&
                     targetAddr.isNotEmpty() &&
-                    runCatching { it.address }.getOrDefault("").equals(targetAddr, ignoreCase = true)
+                    AudioInputClassifier.normalizeAddress(runCatching { it.address }.getOrNull()) == targetAddr
             }
             ?: candidates.firstOrNull {
                 targetAddr.isNotEmpty() &&
-                    runCatching { it.address }.getOrDefault("").equals(targetAddr, ignoreCase = true)
+                    AudioInputClassifier.normalizeAddress(runCatching { it.address }.getOrNull()) == targetAddr
             }
             ?: candidates.firstOrNull {
                 it.type == target.deviceType &&
                     targetProd.isNotEmpty() &&
-                    runCatching { it.productName?.toString().orEmpty() }.getOrDefault("")
+                    AudioInputClassifier.normalizeProductName(runCatching { it.productName?.toString() }.getOrNull())
                         .equals(targetProd, ignoreCase = true)
             }
-            ?: candidates.firstOrNull { it.type == target.deviceType }
     }
 
     private fun findMatchingInputDevice(
@@ -278,25 +419,30 @@ class BluetoothAudioRouter(
         val inputs = runCatching { am.getDevices(AudioManager.GET_DEVICES_INPUTS) }
             .getOrDefault(emptyArray())
             .filter { it.isSource }
-        val commAddr = runCatching { commDevice.address.orEmpty() }.getOrDefault("")
+        val commAddr = AudioInputClassifier.normalizeAddress(runCatching { commDevice.address }.getOrNull())
+        val commProd = AudioInputClassifier.normalizeProductName(runCatching { commDevice.productName?.toString() }.getOrNull())
         return inputs.firstOrNull { it.id == target.id || it.id in target.aliasIds }
             ?: inputs.firstOrNull { it.id == commDevice.id }
             ?: inputs.firstOrNull {
                 it.type == commDevice.type &&
-                    commAddr.isNotBlank() &&
-                    runCatching { it.address.orEmpty() }.getOrDefault("").equals(commAddr, ignoreCase = true)
+                    commAddr.isNotEmpty() &&
+                    AudioInputClassifier.normalizeAddress(runCatching { it.address }.getOrNull()) == commAddr
             }
-            ?: inputs.firstOrNull { it.type == commDevice.type }
+            ?: inputs.firstOrNull {
+                commAddr.isNotEmpty() &&
+                    AudioInputClassifier.normalizeAddress(runCatching { it.address }.getOrNull()) == commAddr
+            }
+            ?: inputs.firstOrNull {
+                it.type == commDevice.type &&
+                    commProd.isNotEmpty() &&
+                    AudioInputClassifier.normalizeProductName(runCatching { it.productName?.toString() }.getOrNull())
+                        .equals(commProd, ignoreCase = true)
+            }
     }
 
-    private fun enterCommunicationModeLocked(am: AudioManager, targetDeviceId: Int) {
-        val currentMode = runCatching { am.mode }.getOrDefault(AudioManager.MODE_NORMAL)
-        if (BluetoothRoutingPolicy.canEnterCommunicationMode(currentMode)) {
-            cleanupTracker.markAcquired(targetDeviceId, previousAudioMode = currentMode)
-            runCatching { am.mode = AudioManager.MODE_IN_COMMUNICATION }
-        } else {
-            cleanupTracker.markAcquired(targetDeviceId, previousAudioMode = null)
-        }
+    private fun enterCommunicationModeLocked(am: AudioManager, targetDeviceId: Int, currentMode: Int) {
+        cleanupTracker.markAcquired(targetDeviceId, previousAudioMode = currentMode)
+        runCatching { am.mode = AudioManager.MODE_IN_COMMUNICATION }
     }
 
     /**
@@ -304,6 +450,12 @@ class BluetoothAudioRouter(
      * disconnect, start failure, onDestroy, or crash failsafe.
      */
     fun release() = synchronized(lock) {
+        released = true
+        disconnectCallbackArmed = false
+        pendingReady?.let { deferred ->
+            if (!deferred.isCompleted) deferred.complete(false)
+            pendingReady = null
+        }
         val am = audioManager ?: return@synchronized
         val currentMode = runCatching { am.mode }.getOrDefault(AudioManager.MODE_NORMAL)
         val (hadActive, modeToRestore) = cleanupTracker.consumeForRelease(currentMode)

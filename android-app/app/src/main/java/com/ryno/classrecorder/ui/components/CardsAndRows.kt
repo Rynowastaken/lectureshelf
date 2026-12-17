@@ -55,8 +55,10 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
@@ -456,7 +458,9 @@ fun ListPageRow(
     meta: String? = null,
     trailing: (@Composable () -> Unit)? = null,
     onClick: (() -> Unit)? = null,
-    showChevron: Boolean = onClick != null && trailing == null
+    showChevron: Boolean = onClick != null && trailing == null,
+    role: Role = Role.Button,
+    titleStyle: TextStyle? = null
 ) {
     val scheme = MaterialTheme.colorScheme
     val dsh = ClassRecorderTheme.dshColors
@@ -467,6 +471,7 @@ fun ListPageRow(
         Modifier.clickable(
             interactionSource = interactionSource,
             indication = ripple(),
+            role = role,
             onClick = onClick
         )
     } else Modifier
@@ -506,7 +511,7 @@ fun ListPageRow(
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = title,
-                style = MaterialTheme.typography.bodyLarge.copy(
+                style = titleStyle ?: MaterialTheme.typography.bodyLarge.copy(
                     fontSize = 15.sp,
                     lineHeight = 21.sp,
                     fontWeight = FontWeight.Normal
@@ -747,7 +752,9 @@ fun DshTextField(
                             onImeAction?.invoke() ?: focusManager.clearFocus()
                         }
                     ),
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .semantics { contentDescription = label ?: placeholder }
                 )
             }
             if (trailing != null) {
@@ -902,7 +909,7 @@ fun DshPrimaryButton(
         }
         Text(
             text = label,
-            style = MaterialTheme.typography.labelLarge,
+            style = MaterialTheme.typography.labelLarge.tabular(),
             color = fg,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
@@ -954,7 +961,7 @@ fun DshSecondaryButton(
             }
             Text(
                 text = label,
-                style = MaterialTheme.typography.labelLarge,
+                style = MaterialTheme.typography.labelLarge.tabular(),
                 color = fg,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis

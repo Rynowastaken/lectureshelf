@@ -51,6 +51,7 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import com.ryno.classrecorder.ui.theme.AppShape
 import com.ryno.classrecorder.ui.theme.ClassRecorderTheme
@@ -104,6 +105,7 @@ fun GlassSurface(
     onClick: (() -> Unit)? = null,
     enabled: Boolean = true,
     contentPadding: PaddingValues = PaddingValues(0.dp),
+    role: Role = Role.Button,
     content: @Composable BoxScope.() -> Unit
 ) {
     val surfaces = ClassRecorderTheme.surfaces
@@ -120,7 +122,7 @@ fun GlassSurface(
         else -> when (tier) {
             GlassTier.Chrome -> AppShape.radiusXl
             GlassTier.Sheet -> AppShape.sheetTop
-            GlassTier.Card -> AppShape.radiusMd
+            GlassTier.Card -> AppShape.radiusLg
             GlassTier.Pill -> AppShape.pill
         }
     }
@@ -191,6 +193,7 @@ fun GlassSurface(
         Modifier.clickable(
             interactionSource = interactionSource,
             indication = ripple(),
+            role = role,
             onClick = onClick
         )
     } else Modifier

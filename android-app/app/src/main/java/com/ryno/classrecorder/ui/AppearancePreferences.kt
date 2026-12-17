@@ -1,7 +1,9 @@
 package com.ryno.classrecorder.ui
 
 import android.content.Context
+import android.content.SharedPreferences
 import com.ryno.classrecorder.ui.theme.AppAccent
+import java.io.File
 
 enum class DshThemeMode { SYSTEM, LIGHT, DARK }
 
@@ -33,16 +35,42 @@ object AppearancePreferences {
     /** Default strength: the middle of the range, which reads as frosted. */
     const val DEFAULT_BACKGROUND_BLUR = 0.45f
 
+    private fun safeGetString(prefs: SharedPreferences, key: String): String? =
+        try {
+            prefs.getString(key, null)
+        } catch (_: ClassCastException) {
+            null
+        }
+
+    private fun safeGetFloat(prefs: SharedPreferences, key: String, defaultValue: Float): Float =
+        try {
+            prefs.getFloat(key, defaultValue)
+        } catch (_: ClassCastException) {
+            defaultValue
+        }
+
+    internal fun isInsideBackgroundDir(context: Context, file: File): Boolean =
+        try {
+            val allowedRoot = File(context.filesDir, "background").canonicalFile
+            val candidate = file.canonicalFile
+            val rootPath = allowedRoot.path
+            val prefix = if (rootPath.endsWith(File.separator)) rootPath else rootPath + File.separator
+            candidate.path.startsWith(prefix)
+        } catch (_: Throwable) {
+            false
+        }
+
     fun loadBackgroundBlur(context: Context): Float {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val raw = prefs.getFloat(KEY_BACKGROUND_BLUR, DEFAULT_BACKGROUND_BLUR)
-        return raw.coerceIn(0f, 1f)
+        val raw = safeGetFloat(prefs, KEY_BACKGROUND_BLUR, DEFAULT_BACKGROUND_BLUR)
+        return if (raw.isFinite()) raw.coerceIn(0f, 1f) else DEFAULT_BACKGROUND_BLUR
     }
 
     fun saveBackgroundBlur(context: Context, strength: Float) {
+        val safe = if (strength.isFinite()) strength.coerceIn(0f, 1f) else DEFAULT_BACKGROUND_BLUR
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
-            .putFloat(KEY_BACKGROUND_BLUR, strength.coerceIn(0f, 1f))
+            .putFloat(KEY_BACKGROUND_BLUR, safe)
             .apply()
     }
 
@@ -61,14 +89,14 @@ object AppearancePreferences {
 
     fun load(context: Context): Pair<DshThemeMode, String> {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val mode = parseThemeMode(prefs.getString(KEY_THEME_MODE, null))
-        val accentId = parseAccentId(prefs.getString(KEY_ACCENT_ID, null))
+        val mode = parseThemeMode(safeGetString(prefs, KEY_THEME_MODE))
+        val accentId = parseAccentId(safeGetString(prefs, KEY_ACCENT_ID))
         return mode to accentId
     }
 
     fun loadLastPresetId(context: Context): String {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val raw = prefs.getString(KEY_LAST_PRESET_ID, null)?.trim()?.lowercase().orEmpty()
+        val raw = safeGetString(prefs, KEY_LAST_PRESET_ID)?.trim()?.lowercase().orEmpty()
         return if (raw in presetIds) raw else AppAccent.Mist.id
     }
 
@@ -92,14 +120,15 @@ object AppearancePreferences {
     /** The chosen background image path, or null when the Mist gradient is in use. */
     fun loadBackgroundPath(context: Context): String? {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val path = prefs.getString(KEY_BACKGROUND_PATH, null)?.takeIf { it.isNotBlank() }
-        // A file the user (or a cleaner app) deleted must not leave the app on a
-        // black backdrop, so verify it is still readable before reporting it.
-        if (path != null && !java.io.File(path).canRead()) {
+        val path = safeGetString(prefs, KEY_BACKGROUND_PATH)?.takeIf { it.isNotBlank() } ?: return null
+        val file = File(path)
+        // Verify canonical confinement inside filesDir/background and readability
+        // so a tampered preference or deleted file never leaves a broken backdrop.
+        if (!isInsideBackgroundDir(context, file) || !file.isFile || !file.canRead()) {
             saveBackgroundPath(context, null)
             return null
         }
-        return path
+        return runCatching { file.canonicalPath }.getOrNull()
     }
 
     fun saveBackgroundPath(context: Context, path: String?) {

@@ -156,8 +156,9 @@ fun DshBackdrop(
     // Lighter than the un-blurred case: a blurred photo no longer produces sharp
     // bright edges, so it needs less help to sit behind text. The old values
     // turned the wallpaper into mud.
+    val scrimColor = if (lightMode) s.backdropTop else Color.Black
     val scrim = if (lightMode) {
-        (0.18f + bright * 0.30f).coerceIn(0.18f, 0.52f)
+        (0.36f + (1f - bright) * 0.28f).coerceIn(0.36f, 0.64f)
     } else {
         (0.22f + bright * 0.30f).coerceIn(0.22f, 0.55f)
     }
@@ -204,7 +205,7 @@ fun DshBackdrop(
                         val image = photo
                         if (image != null) {
                             drawImageCover(image)
-                            drawRect(Color.Black.copy(alpha = scrim))
+                            drawRect(scrimColor.copy(alpha = scrim))
                         }
                         drawRect(brush = bgBrush)
                         if (longest > 0f) {

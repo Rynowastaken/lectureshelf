@@ -14,6 +14,7 @@ import androidx.core.content.ContextCompat
 import com.ryno.classrecorder.core.audio.AudioInputClassifier
 import com.ryno.classrecorder.core.audio.AudioInputDevice
 import com.ryno.classrecorder.core.audio.RawAudioInputDevice
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Thin Android AudioManager adapter for enumerating input devices, resolving platform
@@ -89,12 +90,17 @@ object AndroidAudioInputMonitor {
     ): () -> Unit {
         val audioManager = context.applicationContext.getSystemService(AudioManager::class.java)
             ?: return {}
+        val unregistered = AtomicBoolean(false)
         val callback = object : AudioDeviceCallback() {
             override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+                if (unregistered.get()) return
+                if (addedDevices != null && addedDevices.none { it.isSource }) return
                 onDevicesChanged()
             }
 
             override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+                if (unregistered.get()) return
+                if (removedDevices != null && removedDevices.none { it.isSource }) return
                 onDevicesChanged()
             }
         }
@@ -107,10 +113,8 @@ object AndroidAudioInputMonitor {
         }.getOrDefault(false)
 
         if (!registered) return {}
-        var unregistered = false
         return {
-            if (!unregistered) {
-                unregistered = true
+            if (unregistered.compareAndSet(false, true)) {
                 runCatching { audioManager.unregisterAudioDeviceCallback(callback) }
             }
         }
