@@ -547,7 +547,7 @@ private fun PortalSyncScreen(
                     }
 
                     // Calm Mist Glass handoff overlay while extracting timetable JSON
-                    AnimatedVisibility(
+                    androidx.compose.animation.AnimatedVisibility(
                         visible = isReadingTimetable,
                         enter = fadeIn(DshMotion.quickTween(reduced)),
                         exit = fadeOut(DshMotion.quickTween(reduced)),
