@@ -1,9 +1,14 @@
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::OnceLock;
+use std::time::Duration;
+
 use chrono::{Datelike, NaiveDateTime, NaiveTime, Weekday};
-use reqwest::{header::ACCEPT, StatusCode, Url};
+use reqwest::header::ACCEPT;
+use reqwest::{redirect, StatusCode, Url};
 use serde::{Deserialize, Serialize};
-use std::{sync::OnceLock, time::Duration};
 
 const EPORTAL_SCHEDULE_PATH: &str = "/api/class-schedule";
+const MAX_SCHEDULE_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -55,6 +60,7 @@ pub struct CurrentClassMatch {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct KewutongResponse {
+    #[allow(dead_code)]
     #[serde(default)]
     status: String,
     #[serde(default)]
@@ -69,8 +75,6 @@ struct EportalWrappedResponse {
     school_name: String,
     #[serde(default)]
     slots: Vec<RawSlotRow>,
-    #[serde(default)]
-    data: Vec<RawSlotRow>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -88,6 +92,100 @@ struct RawSlotRow {
     days: Vec<serde_json::Value>,
 }
 
+fn is_valid_share_code(code: &str) -> bool {
+    !code.is_empty()
+        && code
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn normalize_share_url(parsed: &Url) -> Option<Result<String, String>> {
+    let host = parsed.host_str()?;
+    if !host.eq_ignore_ascii_case("uni-campus-app.pages.dev") {
+        return None;
+    }
+    let rest = parsed.path().strip_prefix("/s/")?;
+    let code = rest.split('/').next().unwrap_or("").trim();
+    if !is_valid_share_code(code) {
+        return Some(Err(
+            "Invalid or missing share code in uni-campus-app URL".to_string(),
+        ));
+    }
+    Some(Ok(format!(
+        "https://kewutong.cloud-service.win/api/v2/share/{code}"
+    )))
+}
+
+fn is_forbidden_v4(v4: Ipv4Addr) -> bool {
+    let o = v4.octets();
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || o[0] == 0
+        || (o[0] == 100 && (o[1] & 0b1100_0000) == 64)
+}
+
+fn is_forbidden_v6(v6: Ipv6Addr) -> bool {
+    let seg0 = v6.segments()[0];
+    if v6.is_loopback()
+        || v6.is_unspecified()
+        || v6.is_multicast()
+        || (seg0 & 0xfe00) == 0xfc00
+        || (seg0 & 0xffc0) == 0xfe80
+    {
+        return true;
+    }
+    if let Some(v4) = v6.to_ipv4() {
+        return is_forbidden_v4(v4);
+    }
+    false
+}
+
+pub(crate) fn validate_remote_url(url: &Url, require_https: bool) -> Result<(), String> {
+    let scheme = url.scheme();
+    if require_https {
+        if scheme != "https" {
+            return Err("Schedule URL must use https://".to_string());
+        }
+    } else if scheme != "http" && scheme != "https" {
+        return Err("Schedule URL must use http:// or https://".to_string());
+    }
+
+    let host_raw = url
+        .host_str()
+        .ok_or_else(|| "Schedule URL is missing a host".to_string())?;
+    let host_unbracketed = host_raw
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host_raw);
+
+    if let Ok(ip) = host_unbracketed.parse::<IpAddr>() {
+        let forbidden = match ip {
+            IpAddr::V4(v4) => is_forbidden_v4(v4),
+            IpAddr::V6(v6) => is_forbidden_v6(v6),
+        };
+        if forbidden {
+            return Err("Schedule URL host is not allowed (private or loopback address)".to_string());
+        }
+        return Ok(());
+    }
+
+    let normalized_host = host_unbracketed.trim_end_matches('.').to_ascii_lowercase();
+    if normalized_host.is_empty()
+        || normalized_host == "localhost"
+        || normalized_host.ends_with(".localhost")
+        || normalized_host.ends_with(".local")
+        || normalized_host.ends_with(".internal")
+    {
+        return Err("Schedule URL host is not allowed".to_string());
+    }
+
+    Ok(())
+}
+
 /// Resolves a user-entered schedule source (uni-campus-app share URL, raw share code,
 /// or Personal-NUTC-Eportal JSON endpoint) into a fetchable JSON URL.
 pub fn resolve_schedule_source_url(input: &str) -> Result<String, String> {
@@ -96,12 +194,9 @@ pub fn resolve_schedule_source_url(input: &str) -> Result<String, String> {
         return Err("Schedule source URL cannot be empty".to_string());
     }
 
-    // Direct share code like "qVaaFS5A"
+    // Direct share code like "EXAMPLE01"
     if !trimmed.contains("://") && !trimmed.contains('/') {
-        if trimmed
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        {
+        if is_valid_share_code(trimmed) {
             return Ok(format!(
                 "https://kewutong.cloud-service.win/api/v2/share/{trimmed}"
             ));
@@ -109,23 +204,17 @@ pub fn resolve_schedule_source_url(input: &str) -> Result<String, String> {
         return Err(format!("Invalid schedule source or share code: {trimmed}"));
     }
 
-    // uni-campus-app share URL: https://uni-campus-app.pages.dev/s/<code>
-    if let Some(pos) = trimmed.find("uni-campus-app.pages.dev/s/") {
-        let rest = &trimmed[pos + "uni-campus-app.pages.dev/s/".len()..];
-        let code = rest.split(['?', '#', '/']).next().unwrap_or("").trim();
-        if code.is_empty() {
-            return Err("Missing share code in uni-campus-app URL".to_string());
-        }
-        return Ok(format!(
-            "https://kewutong.cloud-service.win/api/v2/share/{code}"
-        ));
+    let parsed =
+        Url::parse(trimmed).map_err(|_| format!("Unsupported schedule source URL: {trimmed}"))?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err(format!("Unsupported schedule source URL: {trimmed}"));
     }
 
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        return Ok(trimmed.to_string());
+    if let Some(normalized) = normalize_share_url(&parsed) {
+        return normalized;
     }
 
-    Err(format!("Unsupported schedule source URL: {trimmed}"))
+    Ok(trimmed.to_string())
 }
 
 fn parse_raw_rows(rows: Vec<RawSlotRow>) -> Vec<TimeSlotRow> {
@@ -213,8 +302,23 @@ pub fn parse_schedule_json(raw: &str, source_url: &str) -> Result<UnifiedSchedul
         });
     }
 
+    if let Ok(ep) = serde_json::from_str::<EportalWrappedResponse>(raw) {
+        if !ep.slots.is_empty() {
+            return Ok(UnifiedSchedule {
+                school_name: if ep.school_name.is_empty() {
+                    "NUTC Eportal".to_string()
+                } else {
+                    ep.school_name
+                },
+                source_url: source_url.to_string(),
+                synced_at: now,
+                slots: parse_raw_rows(ep.slots),
+            });
+        }
+    }
+
     if let Ok(kw) = serde_json::from_str::<KewutongResponse>(raw) {
-        if !kw.data.is_empty() || kw.status == "ok" {
+        if !kw.data.is_empty() {
             return Ok(UnifiedSchedule {
                 school_name: if kw.school_name.is_empty() {
                     "國立臺中科技大學".to_string()
@@ -224,26 +328,6 @@ pub fn parse_schedule_json(raw: &str, source_url: &str) -> Result<UnifiedSchedul
                 source_url: source_url.to_string(),
                 synced_at: now,
                 slots: parse_raw_rows(kw.data),
-            });
-        }
-    }
-
-    if let Ok(ep) = serde_json::from_str::<EportalWrappedResponse>(raw) {
-        let rows = if !ep.slots.is_empty() {
-            ep.slots
-        } else {
-            ep.data
-        };
-        if !rows.is_empty() {
-            return Ok(UnifiedSchedule {
-                school_name: if ep.school_name.is_empty() {
-                    "NUTC Eportal".to_string()
-                } else {
-                    ep.school_name
-                },
-                source_url: source_url.to_string(),
-                synced_at: now,
-                slots: parse_raw_rows(rows),
             });
         }
     }
@@ -267,8 +351,14 @@ fn parse_time_range(range: &str) -> Option<(NaiveTime, NaiveTime)> {
     let mut parts = normalized.split('~');
     let start_str = parts.next()?.trim();
     let end_str = parts.next()?.trim();
+    if parts.next().is_some() {
+        return None;
+    }
     let start = NaiveTime::parse_from_str(start_str, "%H:%M").ok()?;
     let end = NaiveTime::parse_from_str(end_str, "%H:%M").ok()?;
+    if start > end {
+        return None;
+    }
     Some((start, end))
 }
 
@@ -310,13 +400,14 @@ pub fn match_current_class(
         }
     }
 
-    // Pass 2: upcoming class within grace_minutes
+    // Pass 2: upcoming class within grace_minutes (compared in seconds to avoid 59s truncation)
+    let grace_secs = grace_minutes.max(0).saturating_mul(60);
     let mut best_upcoming: Option<(i64, CurrentClassMatch)> = None;
     for row in &schedule.slots {
         if let Some(Some(course)) = row.days.get(day_idx) {
             if let Some((start, _end)) = parse_time_range(&row.time) {
-                let diff_mins = (start - now_time).num_minutes();
-                if diff_mins > 0 && diff_mins <= grace_minutes {
+                let diff_secs = (start - now_time).num_seconds();
+                if diff_secs > 0 && diff_secs <= grace_secs {
                     let candidate = CurrentClassMatch {
                         kind: MatchKind::Upcoming,
                         slot: row.slot.clone(),
@@ -325,8 +416,8 @@ pub fn match_current_class(
                         course: course.clone(),
                     };
                     match &best_upcoming {
-                        Some((best_diff, _)) if diff_mins >= *best_diff => {}
-                        _ => best_upcoming = Some((diff_mins, candidate)),
+                        Some((best_diff, _)) if diff_secs >= *best_diff => {}
+                        _ => best_upcoming = Some((diff_secs, candidate)),
                     }
                 }
             }
@@ -336,24 +427,54 @@ pub fn match_current_class(
     best_upcoming.map(|(_, m)| m)
 }
 
-pub async fn fetch_schedule(source_input: &str) -> Result<UnifiedSchedule, String> {
+fn schedule_http_client() -> &'static reqwest::Client {
     static HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    HTTP_CLIENT.get_or_init(|| {
+        let policy = redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                attempt.stop()
+            } else if validate_remote_url(attempt.url(), false).is_err() {
+                attempt.error("Redirect to forbidden host")
+            } else {
+                attempt.follow()
+            }
+        });
+        reqwest::Client::builder()
+            .redirect(policy)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+pub async fn fetch_schedule(source_input: &str) -> Result<UnifiedSchedule, String> {
     let resolved = resolve_schedule_source_url(source_input)?;
     let url = Url::parse(&resolved).map_err(|_| "Invalid schedule source URL".to_string())?;
-    let client = HTTP_CLIENT.get_or_init(reqwest::Client::new);
-    let result = fetch_schedule_at(client, &url).await;
+    validate_remote_url(&url, false)?;
+    fetch_schedule_inner(schedule_http_client(), &url).await
+}
+
+async fn fetch_schedule_inner(
+    client: &reqwest::Client,
+    url: &Url,
+) -> Result<UnifiedSchedule, String> {
+    let result = fetch_schedule_at(client, url).await;
 
     // A root URL may already serve schedule JSON. If it does not, try the Portal API.
     if result.is_err() && url.path() == "/" {
-        let endpoint = url.join(EPORTAL_SCHEDULE_PATH).expect("valid portal path");
+        let endpoint = url
+            .join(EPORTAL_SCHEDULE_PATH)
+            .map_err(|e| format!("Failed to construct portal schedule URL: {e}"))?;
         return fetch_schedule_at(client, &endpoint).await;
     }
     result
 }
 
-async fn fetch_schedule_at(client: &reqwest::Client, url: &Url) -> Result<UnifiedSchedule, String> {
+async fn fetch_schedule_at(
+    client: &reqwest::Client,
+    url: &Url,
+) -> Result<UnifiedSchedule, String> {
     let is_eportal = url.path() == EPORTAL_SCHEDULE_PATH;
-    let resp = client
+    let mut resp = client
         .get(url.clone())
         .header(ACCEPT, "application/json")
         // A cold portal request may open a browser and sign in to AIS on the server.
@@ -368,10 +489,25 @@ async fn fetch_schedule_at(client: &reqwest::Client, url: &Url) -> Result<Unifie
         return Err(format!("Schedule server returned HTTP {status}"));
     }
 
-    let body = resp
-        .text()
+    if let Some(len) = resp.content_length() {
+        if len > MAX_SCHEDULE_BODY_BYTES as u64 {
+            return Err("Schedule response exceeds 2 MiB limit".into());
+        }
+    }
+
+    let mut raw_bytes = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .map_err(|e| format!("Failed to read schedule response: {}", e.without_url()))?;
+        .map_err(|e| format!("Failed to read schedule response: {}", e.without_url()))?
+    {
+        if raw_bytes.len().saturating_add(chunk.len()) > MAX_SCHEDULE_BODY_BYTES {
+            return Err("Schedule response exceeds 2 MiB limit".into());
+        }
+        raw_bytes.extend_from_slice(&chunk);
+    }
+    let body = String::from_utf8(raw_bytes)
+        .map_err(|_| "Schedule response is not valid UTF-8".to_string())?;
 
     if requires_sign_in {
         if serde_json::from_str::<serde_json::Value>(&body).is_ok_and(|error| {
@@ -396,10 +532,10 @@ mod tests {
 
     // Shaped like Personal-NUTC-Eportal's /api/class-schedule response.
     const AIS_SCHEDULE: &str = r#"{
-        "source":"NUTC AIS", "sourceUrl":"https://ais.nutc.edu.tw/student/courses/my_week_time.aspx",
+        "source":"NUTC AIS", "sourceUrl":"https://ais.example.edu/student/courses/my_week_time.aspx",
         "timezone":"Asia/Taipei", "fetchedAt":"2026-11-17T12:00:00.000Z", "termLabel":"115年(上)",
         "dayLabels":["週一","週二","週三","週四","週五","週六","週日"],
-        "periods":[{"slot":"11","time":"19:10~20:00","days":[{},{"name":"演算法","teacher":"王老師","room":"3402"},{},{},{},{},{"name":"體育","teacher":"李老師","room":"體育館"}]}],
+        "periods":[{"slot":"11","time":"19:10~20:00","days":[{},{"name":"Algorithms","teacher":"Prof. Wang","room":"Room 201"},{},{},{},{},{"name":"PE","teacher":"Prof. Chen","room":"Gym"}]}],
         "courses":[], "scheduledCells":2, "cached":false, "stale":false, "calendar":{"days":[]}
     }"#;
 
@@ -412,14 +548,17 @@ mod tests {
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-        let parsed = fetch_schedule(&origin).await.unwrap();
+        let url = Url::parse(&origin).unwrap();
+        let parsed = fetch_schedule_inner(&reqwest::Client::new(), &url)
+            .await
+            .unwrap();
         assert_eq!(parsed.source_url, format!("{origin}/api/class-schedule"));
         assert_eq!(parsed.school_name, "國立臺中科技大學");
         let row = &parsed.slots[0];
         assert_eq!(row.slot, "11");
         assert_eq!(row.time, "19:10~20:00");
         assert!(row.days[0].is_none());
-        assert_eq!(row.days[6].as_ref().unwrap().name, "體育");
+        assert_eq!(row.days[6].as_ref().unwrap().name, "PE");
 
         let tuesday = NaiveDate::from_ymd_opt(2026, 11, 17)
             .unwrap()
@@ -427,9 +566,9 @@ mod tests {
             .unwrap();
         let matched = match_current_class(&parsed, tuesday, 15).unwrap();
         assert_eq!(matched.kind, MatchKind::Active);
-        assert_eq!(matched.course.name, "演算法");
-        assert_eq!(matched.course.teacher, "王老師");
-        assert_eq!(matched.course.room, "3402");
+        assert_eq!(matched.course.name, "Algorithms");
+        assert_eq!(matched.course.teacher, "Prof. Wang");
+        assert_eq!(matched.course.room, "Room 201");
         server.abort();
     }
 
@@ -446,17 +585,35 @@ mod tests {
         );
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-        let error = fetch_schedule(&endpoint).await.unwrap_err();
+        let url = Url::parse(&endpoint).unwrap();
+        let error = fetch_schedule_inner(&reqwest::Client::new(), &url)
+            .await
+            .unwrap_err();
         assert!(error.contains("sign in"), "{error}");
         assert!(error.contains("JSON"), "{error}");
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn rejects_loopback_and_private_schedule_urls() {
+        assert!(fetch_schedule("http://127.0.0.1:8080/api/class-schedule")
+            .await
+            .is_err());
+        assert!(fetch_schedule("http://localhost:8080/api/class-schedule")
+            .await
+            .is_err());
+        assert!(fetch_schedule("http://169.254.169.254/latest/meta-data/")
+            .await
+            .is_err());
+        assert!(fetch_schedule("http://10.0.0.1/schedule").await.is_err());
+        assert!(fetch_schedule("http://[::1]:8080/schedule").await.is_err());
     }
 
     #[test]
     fn imports_ais_json_without_using_the_private_ais_url_for_refresh() {
         let parsed = parse_schedule_json(AIS_SCHEDULE, "").unwrap();
         assert_eq!(parsed.source_url, "");
-        assert_eq!(parsed.slots[0].days[1].as_ref().unwrap().name, "演算法");
+        assert_eq!(parsed.slots[0].days[1].as_ref().unwrap().name, "Algorithms");
     }
 
     #[test]
@@ -478,18 +635,19 @@ mod tests {
     #[test]
     fn test_resolve_uni_campus_share_url() {
         assert_eq!(
-            resolve_schedule_source_url("https://uni-campus-app.pages.dev/s/qVaaFS5A").unwrap(),
-            "https://kewutong.cloud-service.win/api/v2/share/qVaaFS5A"
+            resolve_schedule_source_url("https://uni-campus-app.pages.dev/s/EXAMPLE01").unwrap(),
+            "https://kewutong.cloud-service.win/api/v2/share/EXAMPLE01"
         );
         assert_eq!(
-            resolve_schedule_source_url("qVaaFS5A").unwrap(),
-            "https://kewutong.cloud-service.win/api/v2/share/qVaaFS5A"
+            resolve_schedule_source_url("EXAMPLE01").unwrap(),
+            "https://kewutong.cloud-service.win/api/v2/share/EXAMPLE01"
         );
         assert_eq!(
             resolve_schedule_source_url("https://my-eportal.example.com/api/schedule").unwrap(),
             "https://my-eportal.example.com/api/schedule"
         );
         assert!(resolve_schedule_source_url("   ").is_err());
+        assert!(resolve_schedule_source_url("https://uni-campus-app.pages.dev/s/").is_err());
     }
 
     #[test]
@@ -500,34 +658,42 @@ mod tests {
             "schoolName":"國立臺中科技大學",
             "expiresAt":1802314774943,
             "data":[
-                {"slot":"1","time":"08:10~09:00","days":[{},{"name":"體育","teacher":"李俊杰","room":"0000","color":"#FFD600"},{"name":"大學之道","teacher":"何昕家","room":"3309","color":"#00DAC3"},{},{},{},{}]}
+                {"slot":"1","time":"08:10~09:00","days":[{},{"name":"PE","teacher":"Prof. Chen","room":"Room 100","color":"#FFD600"},{"name":"Demo Course","teacher":"Prof. Lin","room":"Room 101","color":"#00DAC3"},{},{},{},{}]}
             ]
         }"##;
         let parsed = parse_schedule_json(
             raw,
-            "https://kewutong.cloud-service.win/api/v2/share/qVaaFS5A",
+            "https://kewutong.cloud-service.win/api/v2/share/EXAMPLE01",
         )
         .unwrap();
         assert_eq!(parsed.school_name, "國立臺中科技大學");
         assert_eq!(parsed.slots.len(), 1);
         assert!(parsed.slots[0].days[0].is_none());
         let tue = parsed.slots[0].days[1].as_ref().unwrap();
-        assert_eq!(tue.name, "體育");
-        assert_eq!(tue.teacher, "李俊杰");
-        assert_eq!(tue.room, "0000");
+        assert_eq!(tue.name, "PE");
+        assert_eq!(tue.teacher, "Prof. Chen");
+        assert_eq!(tue.room, "Room 100");
     }
 
     #[test]
     fn test_parse_eportal_schedule() {
         let raw = r##"{
+            "status": "ok",
             "schoolName": "NUTC Eportal",
             "slots": [
-                {"slot":"5","time":"13:25~14:15","days":[{"name":"演算法","teacher":"王老師","room":"3402"},{},{},{},{},{},{}]}
+                {"slot":"5","time":"13:25~14:15","days":[{"name":"Algorithms","teacher":"Prof. Wang","room":"Room 201"},{},{},{},{},{},{}]}
             ]
         }"##;
-        let parsed = parse_schedule_json(raw, "https://eportal.local/api/schedule").unwrap();
+        let parsed = parse_schedule_json(raw, "https://eportal.example.com/api/schedule").unwrap();
         assert_eq!(parsed.school_name, "NUTC Eportal");
-        assert_eq!(parsed.slots[0].days[0].as_ref().unwrap().name, "演算法");
+        assert_eq!(parsed.slots[0].days[0].as_ref().unwrap().name, "Algorithms");
+    }
+
+    #[test]
+    fn test_parse_time_range_validation() {
+        assert!(parse_time_range("08:10~09:00").is_some());
+        assert!(parse_time_range("09:00~08:10").is_none());
+        assert!(parse_time_range("08:10~09:00~10:00").is_none());
     }
 
     #[test]
@@ -536,7 +702,7 @@ mod tests {
             "status":"ok",
             "schoolName":"國立臺中科技大學",
             "data":[
-                {"slot":"1","time":"08:10~09:00","days":[{},{"name":"體育","teacher":"李俊杰","room":"0000","color":"#FFD600"},{},{},{},{},{}]}
+                {"slot":"1","time":"08:10~09:00","days":[{},{"name":"PE","teacher":"Prof. Chen","room":"Room 100","color":"#FFD600"},{},{},{},{},{}]}
             ]
         }"##;
         let sched = parse_schedule_json(raw, "test").unwrap();
@@ -548,7 +714,16 @@ mod tests {
             .unwrap();
         let m1 = match_current_class(&sched, active_dt, 15).unwrap();
         assert_eq!(m1.kind, MatchKind::Active);
-        assert_eq!(m1.course.name, "體育");
+        assert_eq!(m1.course.name, "PE");
+
+        // 30 seconds before class starts (verifies no 59-second blind spot)
+        let just_before_dt = NaiveDate::from_ymd_opt(2026, 11, 10)
+            .unwrap()
+            .and_hms_opt(8, 9, 30)
+            .unwrap();
+        let m_sec = match_current_class(&sched, just_before_dt, 15).unwrap();
+        assert_eq!(m_sec.kind, MatchKind::Upcoming);
+        assert_eq!(m_sec.course.name, "PE");
 
         let upcoming_dt = NaiveDate::from_ymd_opt(2026, 11, 10)
             .unwrap()
@@ -556,7 +731,7 @@ mod tests {
             .unwrap();
         let m2 = match_current_class(&sched, upcoming_dt, 15).unwrap();
         assert_eq!(m2.kind, MatchKind::Upcoming);
-        assert_eq!(m2.course.name, "體育");
+        assert_eq!(m2.course.name, "PE");
 
         let none_dt = NaiveDate::from_ymd_opt(2026, 11, 15)
             .unwrap()

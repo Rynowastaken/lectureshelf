@@ -11,6 +11,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
@@ -127,6 +128,8 @@ fun ScrubWaveformCanvas(
     unplayedColor: Color = ClassRecorderTheme.dshColors.textTertiary,
     playheadColor: Color = MaterialTheme.colorScheme.onSurface
 ) {
+    val currentOnScrub by rememberUpdatedState(onScrub)
+    val currentOnScrubFinished by rememberUpdatedState(onScrubFinished)
     var dragging by remember { mutableStateOf(false) }
     var dragFraction by remember { mutableFloatStateOf(progress) }
     val displayProgress = (if (dragging) dragFraction else progress).coerceIn(0f, 1f)
@@ -141,8 +144,8 @@ fun ScrubWaveformCanvas(
                 contentDescription = "Playback position $quantizedPercent percent"
                 setProgress { target ->
                     val clamped = target.coerceIn(0f, 1f)
-                    onScrub(clamped)
-                    onScrubFinished?.invoke()
+                    currentOnScrub(clamped)
+                    currentOnScrubFinished?.invoke()
                     true
                 }
             }
@@ -150,8 +153,8 @@ fun ScrubWaveformCanvas(
                 detectTapGestures { offset ->
                     if (size.width > 0) {
                         val frac = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
-                        onScrub(frac)
-                        onScrubFinished?.invoke()
+                        currentOnScrub(frac)
+                        currentOnScrubFinished?.invoke()
                     }
                 }
             }
@@ -162,7 +165,7 @@ fun ScrubWaveformCanvas(
                             dragging = true
                             val frac = (start.x / size.width.toFloat()).coerceIn(0f, 1f)
                             dragFraction = frac
-                            onScrub(frac)
+                            currentOnScrub(frac)
                         }
                     },
                     onHorizontalDrag = { change, _ ->
@@ -170,16 +173,16 @@ fun ScrubWaveformCanvas(
                         if (size.width > 0) {
                             val frac = (change.position.x / size.width.toFloat()).coerceIn(0f, 1f)
                             dragFraction = frac
-                            onScrub(frac)
+                            currentOnScrub(frac)
                         }
                     },
                     onDragEnd = {
                         dragging = false
-                        onScrubFinished?.invoke()
+                        currentOnScrubFinished?.invoke()
                     },
                     onDragCancel = {
                         dragging = false
-                        onScrubFinished?.invoke()
+                        currentOnScrubFinished?.invoke()
                     }
                 )
             }

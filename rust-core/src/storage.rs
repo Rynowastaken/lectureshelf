@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::schedule::{CurrentClassMatch, UnifiedSchedule};
 
+const MAX_SEGMENT_BYTES: usize = 120;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RecordingRecord {
@@ -28,10 +30,11 @@ pub struct Storage {
     conn: Mutex<Connection>,
     schedule_cache: Mutex<Option<Option<UnifiedSchedule>>>,
     data_version: AtomicU64,
+    recordings_dir: PathBuf,
 }
 
 impl Storage {
-    pub fn open(db_path: &Path) -> Result<Self, String> {
+    pub fn open(db_path: &Path, recordings_dir: PathBuf) -> Result<Self, String> {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("Failed to create db dir: {e}"))?;
@@ -43,17 +46,22 @@ impl Storage {
              PRAGMA synchronous = NORMAL;
              PRAGMA busy_timeout = 5000;",
         );
-        Self::from_conn(conn)
+        Self::from_conn(conn, recordings_dir)
     }
 
     #[cfg(test)]
     pub(crate) fn open_in_memory() -> Result<Self, String> {
-        let conn = Connection::open_in_memory()
-            .map_err(|e| format!("Failed to open in-memory sqlite db: {e}"))?;
-        Self::from_conn(conn)
+        Self::open_in_memory_with_dir(std::env::temp_dir().join("class_recorder_test_recordings"))
     }
 
-    fn from_conn(conn: Connection) -> Result<Self, String> {
+    #[cfg(test)]
+    pub(crate) fn open_in_memory_with_dir(recordings_dir: PathBuf) -> Result<Self, String> {
+        let conn = Connection::open_in_memory()
+            .map_err(|e| format!("Failed to open in-memory sqlite db: {e}"))?;
+        Self::from_conn(conn, recordings_dir)
+    }
+
+    fn from_conn(conn: Connection, recordings_dir: PathBuf) -> Result<Self, String> {
         conn.execute_batch(
             "
             CREATE TABLE IF NOT EXISTS schedules (
@@ -91,7 +99,12 @@ impl Storage {
             conn: Mutex::new(conn),
             schedule_cache: Mutex::new(None),
             data_version: AtomicU64::new(1),
+            recordings_dir,
         })
+    }
+
+    pub fn recordings_dir(&self) -> &Path {
+        &self.recordings_dir
     }
 
     pub fn data_version(&self) -> u64 {
@@ -117,9 +130,9 @@ impl Storage {
                 params![schedule.source_url, json_data, schedule.synced_at],
             )
             .map_err(|e| format!("Failed to save schedule: {e}"))?;
-        }
-        if let Ok(mut cache) = self.schedule_cache.lock() {
-            *cache = Some(Some(schedule.clone()));
+            if let Ok(mut cache) = self.schedule_cache.lock() {
+                *cache = Some(Some(schedule.clone()));
+            }
         }
         self.bump_version();
         Ok(())
@@ -131,21 +144,19 @@ impl Storage {
                 return Ok(cached.clone());
             }
         }
-        let parsed = {
-            let conn = self.conn.lock().map_err(|_| "Storage lock poisoned")?;
-            let raw: Option<String> = conn
-                .query_row("SELECT json_data FROM schedules WHERE id = 1", [], |row| {
-                    row.get(0)
-                })
-                .optional()
-                .map_err(|e| format!("Failed to load schedule: {e}"))?;
-            match raw {
-                Some(s) => Some(
-                    serde_json::from_str::<UnifiedSchedule>(&s)
-                        .map_err(|e| format!("Failed to parse stored schedule: {e}"))?,
-                ),
-                None => None,
-            }
+        let conn = self.conn.lock().map_err(|_| "Storage lock poisoned")?;
+        let raw: Option<String> = conn
+            .query_row("SELECT json_data FROM schedules WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .optional()
+            .map_err(|e| format!("Failed to load schedule: {e}"))?;
+        let parsed = match raw {
+            Some(s) => Some(
+                serde_json::from_str::<UnifiedSchedule>(&s)
+                    .map_err(|e| format!("Failed to parse stored schedule: {e}"))?,
+            ),
+            None => None,
         };
         if let Ok(mut cache) = self.schedule_cache.lock() {
             *cache = Some(parsed.clone());
@@ -216,7 +227,7 @@ impl Storage {
         limit: usize,
     ) -> Result<Vec<RecordingRecord>, String> {
         let conn = self.conn.lock().map_err(|_| "Storage lock poisoned")?;
-        let limit_i64 = limit.max(1) as i64;
+        let limit_i64 = limit.clamp(1, 500) as i64;
         if let Some(course) = course_filter.map(str::trim).filter(|s| !s.is_empty()) {
             let mut stmt = conn
                 .prepare_cached(
@@ -242,37 +253,69 @@ impl Storage {
         notes: Option<&str>,
         tags: Option<Vec<String>>,
     ) -> Result<RecordingRecord, String> {
-        let existing = self
-            .get_recording(id)?
-            .ok_or_else(|| format!("Recording not found: {id}"))?;
-        let new_notes = notes.unwrap_or(&existing.notes).to_string();
-        let new_tags = tags.unwrap_or(existing.tags);
-        let tags_json = serde_json::to_string(&new_tags).unwrap_or_else(|_| "[]".to_string());
-
-        {
+        let updated = {
             let conn = self.conn.lock().map_err(|_| "Storage lock poisoned")?;
+            let mut existing = conn
+                .query_row(
+                    "SELECT id, file_path, course_name, teacher, room, slot, started_at, duration_ms, status, notes, tags
+                     FROM recordings WHERE id = ?1",
+                    params![id],
+                    row_to_recording,
+                )
+                .optional()
+                .map_err(|e| format!("Failed to query recording: {e}"))?
+                .ok_or_else(|| format!("Recording not found: {id}"))?;
+            if let Some(n) = notes {
+                existing.notes = n.to_string();
+            }
+            if let Some(t) = tags {
+                existing.tags = t;
+            }
+            let tags_json =
+                serde_json::to_string(&existing.tags).unwrap_or_else(|_| "[]".to_string());
             conn.execute(
                 "UPDATE recordings SET notes = ?1, tags = ?2 WHERE id = ?3",
-                params![new_notes, tags_json, id],
+                params![existing.notes, tags_json, id],
             )
             .map_err(|e| format!("Failed to update notes: {e}"))?;
-        }
+            existing
+        };
         self.bump_version();
-        self.get_recording(id)?
-            .ok_or_else(|| format!("Recording not found: {id}"))
+        Ok(updated)
     }
 
     pub fn delete_recording(&self, id: &str) -> Result<(), String> {
-        let existing = self.get_recording(id)?;
-        if let Some(rec) = existing {
-            let _ = std::fs::remove_file(&rec.file_path);
-        }
-        {
+        let file_path = {
             let conn = self.conn.lock().map_err(|_| "Storage lock poisoned")?;
+            let path: Option<String> = conn
+                .query_row(
+                    "SELECT file_path FROM recordings WHERE id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| format!("Failed to query recording: {e}"))?;
             conn.execute("DELETE FROM recordings WHERE id = ?1", params![id])
                 .map_err(|e| format!("Failed to delete recording: {e}"))?;
-        }
+            path
+        };
         self.bump_version();
+        if let Some(raw_path) = file_path {
+            let candidate = Path::new(&raw_path);
+            let is_symlink = std::fs::symlink_metadata(candidate)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(true);
+            if !is_symlink {
+                if let (Ok(canon_base), Ok(canon_file)) = (
+                    std::fs::canonicalize(&self.recordings_dir),
+                    std::fs::canonicalize(candidate),
+                ) {
+                    if canon_file.starts_with(&canon_base) && canon_file != canon_base {
+                        let _ = std::fs::remove_file(&canon_file);
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -315,7 +358,9 @@ impl Storage {
 }
 
 fn collect_recording_rows(
-    rows: rusqlite::Result<rusqlite::MappedRows<'_, impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<RecordingRecord>>>,
+    rows: rusqlite::Result<
+        rusqlite::MappedRows<'_, impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<RecordingRecord>>,
+    >,
 ) -> Result<Vec<RecordingRecord>, String> {
     let mapped = rows.map_err(|e| format!("Failed to list recordings: {e}"))?;
     mapped
@@ -352,11 +397,23 @@ pub fn sanitize_segment(s: &str) -> String {
             _ => c,
         })
         .collect();
-    let trimmed = cleaned.trim_matches('.').trim();
-    if trimmed.is_empty() {
+    let trimmed = cleaned.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return "Uncategorized".to_string();
+    }
+    let truncated = if trimmed.len() > MAX_SEGMENT_BYTES {
+        let mut end = MAX_SEGMENT_BYTES;
+        while end > 0 && !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        trimmed[..end].trim_matches(|c: char| c == '.' || c.is_whitespace())
+    } else {
+        trimmed
+    };
+    if truncated.is_empty() || truncated == "." || truncated == ".." {
         "Uncategorized".to_string()
     } else {
-        trimmed.to_string()
+        truncated.to_string()
     }
 }
 
@@ -469,7 +526,18 @@ pub fn build_recording_path_with_options(
         format!("{date_str}_{time_str}_Recording")
     };
 
-    base_dir.join(folder).join(format!("{stem}.m4a"))
+    let dir = base_dir.join(folder);
+    let candidate = dir.join(format!("{stem}.m4a"));
+    if !candidate.exists() {
+        return candidate;
+    }
+    for suffix in 2u32..=9999 {
+        let next = dir.join(format!("{stem}-{suffix}.m4a"));
+        if !next.exists() {
+            return next;
+        }
+    }
+    dir.join(format!("{stem}-{}.m4a", uuid::Uuid::new_v4()))
 }
 
 #[cfg(test)]
@@ -477,6 +545,17 @@ mod tests {
     use super::*;
     use crate::schedule::{CourseSlot, MatchKind, TimeSlotRow};
     use chrono::NaiveDate;
+
+    #[test]
+    fn test_sanitize_segment_traversal_and_truncation() {
+        assert_eq!(sanitize_segment(". .. ."), "Uncategorized");
+        assert_eq!(sanitize_segment(".."), "Uncategorized");
+        assert_eq!(sanitize_segment(" . "), "Uncategorized");
+        let long_cjk = "課".repeat(60); // 180 bytes
+        let sanitized = sanitize_segment(&long_cjk);
+        assert!(sanitized.len() <= MAX_SEGMENT_BYTES);
+        assert!(std::str::from_utf8(sanitized.as_bytes()).is_ok());
+    }
 
     #[test]
     fn test_sanitize_and_build_path() {
@@ -491,15 +570,15 @@ mod tests {
             weekday_index: 4,
             course: CourseSlot {
                 name: "C++/Web: Lab".to_string(),
-                teacher: "王".to_string(),
-                room: "33/09".to_string(),
+                teacher: "Prof. Lin".to_string(),
+                room: "10/01".to_string(),
                 color: "#00DAC3".to_string(),
             },
         };
         let p = build_recording_path(Path::new("/recordings"), Some(&m), dt);
         assert_eq!(
             p,
-            PathBuf::from("/recordings/C++_Web_ Lab/2026-11-13_0810_C++_Web_ Lab_33_09.m4a")
+            PathBuf::from("/recordings/C++_Web_ Lab/2026-11-13_0810_C++_Web_ Lab_10_01.m4a")
         );
 
         let p_none = build_recording_path(Path::new("/recordings"), None, dt);
@@ -521,9 +600,9 @@ mod tests {
             time: "10:10~11:00".to_string(),
             weekday_index: 4,
             course: CourseSlot {
-                name: "大學之道".to_string(),
-                teacher: "何昕家".to_string(),
-                room: "3309".to_string(),
+                name: "Demo Course".to_string(),
+                teacher: "Prof. Lin".to_string(),
+                room: "Room 101".to_string(),
                 color: "#00DAC3".to_string(),
             },
         };
@@ -536,7 +615,7 @@ mod tests {
         );
         assert_eq!(
             p,
-            PathBuf::from("/recordings/大學之道/大學之道 2026-11-13 - 3.m4a")
+            PathBuf::from("/recordings/Demo Course/Demo Course 2026-11-13 - 3.m4a")
         );
 
         let p_fmt = build_recording_path_with_options(
@@ -549,7 +628,7 @@ mod tests {
         );
         assert_eq!(
             p_fmt,
-            PathBuf::from("/recordings/大學之道/大學之道 Nov 13 - 2.m4a")
+            PathBuf::from("/recordings/Demo Course/Demo Course Nov 13 - 2.m4a")
         );
     }
 
@@ -560,9 +639,9 @@ mod tests {
         let rec = RecordingRecord {
             id: "rec-1".to_string(),
             file_path: "/tmp/nonexistent.m4a".to_string(),
-            course_name: "大學之道".to_string(),
-            teacher: "何昕家".to_string(),
-            room: "3309".to_string(),
+            course_name: "Demo Course".to_string(),
+            teacher: "Prof. Lin".to_string(),
+            room: "Room 101".to_string(),
             slot: "1".to_string(),
             started_at: 1700000000,
             duration_ms: 0,
@@ -586,7 +665,7 @@ mod tests {
         assert_eq!(updated.notes, "Discussed midterm project");
         assert_eq!(updated.tags, vec!["midterm", "summary"]);
 
-        let list = storage.list_recordings(Some("大學之道"), 10).unwrap();
+        let list = storage.list_recordings(Some("Demo Course"), 10).unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].id, "rec-1");
     }
@@ -596,7 +675,7 @@ mod tests {
         let storage = Storage::open_in_memory().unwrap();
         let sched = UnifiedSchedule {
             school_name: "國立臺中科技大學".to_string(),
-            source_url: "https://kewutong.cloud-service.win/api/v2/share/qVaaFS5A".to_string(),
+            source_url: "https://kewutong.cloud-service.win/api/v2/share/EXAMPLE01".to_string(),
             synced_at: 1700000000,
             slots: vec![TimeSlotRow {
                 slot: "1".to_string(),

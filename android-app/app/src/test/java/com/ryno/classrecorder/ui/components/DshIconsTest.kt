@@ -10,6 +10,7 @@ class DshIconsTest {
             DshIcons.Add,
             DshIcons.ArrowBack,
             DshIcons.AutoAwesome,
+            DshIcons.Bluetooth,
             DshIcons.CalendarMonth,
             DshIcons.Check,
             DshIcons.Checklist,
@@ -24,6 +25,7 @@ class DshIconsTest {
             DshIcons.FolderZip,
             DshIcons.Forward10,
             DshIcons.GraphicEq,
+            DshIcons.HeadsetMic,
             DshIcons.Hub,
             DshIcons.Link,
             DshIcons.Mic,
@@ -40,9 +42,10 @@ class DshIconsTest {
             DshIcons.SearchOff,
             DshIcons.Settings,
             DshIcons.Stop,
-            DshIcons.Terminal
+            DshIcons.Terminal,
+            DshIcons.Usb
         )
-        assertTrue(all.size == 34)
+        assertTrue(all.size == 37)
         for (vec in all) {
             assertTrue("Empty vector ${vec.name}", vec.root.size > 0)
         }

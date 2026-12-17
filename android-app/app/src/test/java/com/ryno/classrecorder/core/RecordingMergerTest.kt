@@ -1,9 +1,16 @@
 package com.ryno.classrecorder.core
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.fail
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
 
 class RecordingMergerTest {
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
     private fun rec(
         id: String,
         startedAt: Long,
@@ -38,5 +45,21 @@ class RecordingMergerTest {
 
         assertEquals("Part 1 intro\n\nPart 2 recap", RecordingMerger.mergeNotes(listOf(a, b, c)))
         assertEquals(listOf("midterm", "ch1", "summary"), RecordingMerger.mergeTags(listOf(a, b, c)))
+    }
+
+    @Test
+    fun mergeM4aFilesRejectsOutputMatchingInputCanonicalPath() {
+        val dir = tempFolder.newFolder("audio")
+        val sub = File(dir, "nested").apply { mkdirs() }
+        val in1 = File(dir, "part1.m4a").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+        val in2 = File(dir, "part2.m4a").apply { writeBytes(byteArrayOf(4, 5, 6)) }
+        val aliasToIn1 = File(sub, "../part1.m4a")
+
+        try {
+            RecordingMerger.mergeM4aFiles(listOf(in1, in2), aliasToIn1)
+            fail("Expected IllegalArgumentException when output matches an input canonical path")
+        } catch (_: IllegalArgumentException) {
+            // expected
+        }
     }
 }

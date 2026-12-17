@@ -1,7 +1,10 @@
 package com.ryno.classrecorder.ui.screens
 
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
@@ -34,15 +37,16 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -62,17 +66,19 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.ryno.classrecorder.core.AppDefaults
-import android.net.Uri
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
+import com.ryno.classrecorder.core.PortalScheduleEndpoint
+import com.ryno.classrecorder.core.audio.ActiveMicState
+import com.ryno.classrecorder.core.audio.AudioInputDevice
 import com.ryno.classrecorder.ui.AppearancePreferences
 import com.ryno.classrecorder.ui.CustomBackground
 import com.ryno.classrecorder.ui.CustomBackgroundRevision
@@ -93,6 +99,7 @@ import com.ryno.classrecorder.ui.components.OverviewFooterRow
 import com.ryno.classrecorder.ui.components.OverviewGlyph
 import com.ryno.classrecorder.ui.components.SettingsIcon
 import com.ryno.classrecorder.ui.components.SettingsSwitchTile
+import com.ryno.classrecorder.ui.components.StatusDot
 import com.ryno.classrecorder.ui.components.dshSwitchColors
 import com.ryno.classrecorder.ui.theme.AppAccent
 import com.ryno.classrecorder.ui.theme.AppShape
@@ -103,6 +110,11 @@ import com.ryno.classrecorder.ui.theme.DshPalette
 import com.ryno.classrecorder.ui.theme.DshSurfaces
 import com.ryno.classrecorder.ui.theme.StatusTone
 import com.ryno.classrecorder.ui.theme.resolveAppAccent
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+private const val MAX_TEMPLATE_LENGTH = 120
 
 private val DATE_FORMATS = listOf(
     "yyyy-MM-dd",
@@ -126,9 +138,16 @@ private val PLACEHOLDER_TOKENS = listOf(
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun SettingsScreen(
+internal fun SettingsScreen(
     ui: MainUiState,
+    isRecording: Boolean = false,
+    hasMicPermission: Boolean = true,
     onDismiss: () -> Unit,
+    onRequestMicPermission: () -> Unit = {},
+    onRequestBluetoothPermission: () -> Unit = {},
+    onSelectAutoMicrophone: () -> Unit = {},
+    onSelectMicrophone: (AudioInputDevice) -> Unit = {},
+    onRefreshAudioInputs: () -> Unit = {},
     onSelectThemeMode: (DshThemeMode) -> Unit,
     onSelectAccentId: (String) -> Unit,
     onSaveFilenameTemplate: (String, String) -> Unit,
@@ -136,16 +155,21 @@ fun SettingsScreen(
     onToggleMcp: () -> Unit,
     onCheckUpdates: () -> Unit = {},
     onInstallUpdate: ((Intent) -> Unit) -> Unit = {},
-    onShowMessage: (String) -> Unit
+    onShowMessage: (String) -> Unit,
+    onOpenPortalSignIn: (PortalScheduleEndpoint) -> Unit = {}
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val scheme = MaterialTheme.colorScheme
     val surfaces = ClassRecorderTheme.surfaces
     val reduced = ClassRecorderTheme.reducedMotion
 
     var showMcpEndpoints by rememberSaveable { mutableStateOf(false) }
+    var showMicPicker by rememberSaveable { mutableStateOf(false) }
     var scheduleUrl by rememberSaveable(ui.scheduleSourceInput) { mutableStateOf(ui.scheduleSourceInput) }
-    var templateInput by rememberSaveable(ui.filenameTemplate) { mutableStateOf(ui.filenameTemplate) }
+    var templateInput by rememberSaveable(ui.filenameTemplate) {
+        mutableStateOf(ui.filenameTemplate.take(MAX_TEMPLATE_LENGTH))
+    }
     var dateFormatInput by rememberSaveable(ui.dateFormat) { mutableStateOf(ui.dateFormat) }
     var lastPresetId by rememberSaveable {
         mutableStateOf(
@@ -155,7 +179,7 @@ fun SettingsScreen(
     }
 
     val activeAccent = resolveAppAccent(ui.accentId)
-    val lanUrl = "http://${ui.lanIp}:${ui.mcpStatus.port}/mcp"
+    val activeMcpUrl = "http://${ui.lanIp}:${ui.mcpStatus.port}/mcp"
     val sampleCourse = ui.schedule?.slots
         ?.flatMap { it.days }
         ?.firstOrNull { it != null && it.name.isNotBlank() }
@@ -172,13 +196,18 @@ fun SettingsScreen(
         ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
-        // Copy immediately: the picker's read grant is transient, and decoding
-        // a 48 MP photo on the UI thread later would stall the frame.
-        val saved = CustomBackground.save(context, uri)
-        if (saved != null) {
-            AppearancePreferences.saveBackgroundPath(context, saved)
-            CustomBackgroundRevision.bump()
-            customBackgroundPath = saved
+        // Copy off the main thread: decoding a large photo on Main stalls frames.
+        scope.launch(Dispatchers.IO) {
+            val saved = CustomBackground.save(context, uri)
+            withContext(Dispatchers.Main) {
+                if (saved != null) {
+                    AppearancePreferences.saveBackgroundPath(context, saved)
+                    CustomBackgroundRevision.bump()
+                    customBackgroundPath = saved
+                } else {
+                    onShowMessage("Could not load selected photo")
+                }
+            }
         }
     }
 
@@ -194,10 +223,22 @@ fun SettingsScreen(
         UiFormatters.previewFilename(
             template = templateInput,
             dateFormat = dateFormatInput,
-            courseName = sampleCourse?.name ?: "大學之道",
-            room = sampleCourse?.room?.ifBlank { "3309" } ?: "3309",
-            teacher = sampleCourse?.teacher?.ifBlank { "何昕家" } ?: "何昕家"
+            courseName = sampleCourse?.name ?: "Intro to Algorithms",
+            room = sampleCourse?.room?.ifBlank { "Room 204" } ?: "Room 204",
+            teacher = sampleCourse?.teacher?.ifBlank { "Instructor" } ?: "Instructor"
         )
+    }
+
+    val submitScheduleSync = {
+        val trimmed = scheduleUrl.trim()
+        if (trimmed.isNotEmpty() && !ui.isSyncing) {
+            val endpoint = PortalScheduleEndpoint.parse(trimmed)
+            if (endpoint != null) {
+                onOpenPortalSignIn(endpoint)
+            } else {
+                onSyncSchedule(trimmed)
+            }
+        }
     }
 
     AppPage(
@@ -222,7 +263,7 @@ fun SettingsScreen(
                         },
                         title = "On-device MCP server",
                         subtitle = if (ui.mcpStatus.running) {
-                            "Listening on port ${ui.mcpStatus.port}"
+                            "Listening on 0.0.0.0:${ui.mcpStatus.port}"
                         } else {
                             "Stopped · Toggle to expose agent tools"
                         },
@@ -230,7 +271,10 @@ fun SettingsScreen(
                             Switch(
                                 checked = ui.mcpStatus.running,
                                 onCheckedChange = { onToggleMcp() },
-                                colors = dshSwitchColors()
+                                colors = dshSwitchColors(),
+                                modifier = Modifier.semantics {
+                                    contentDescription = "Toggle on-device MCP server"
+                                }
                             )
                         },
                         footer = {
@@ -241,9 +285,9 @@ fun SettingsScreen(
                                 // that used to follow it is gone - the trailing
                                 // chevron already signals "tap for more".
                                 text = if (ui.mcpStatus.running) {
-                                    lanUrl
+                                    activeMcpUrl
                                 } else {
-                                    "Stopped · tap to see connection commands"
+                                    "Stopped · Tap to see connection commands"
                                 }
                             )
                         },
@@ -261,6 +305,71 @@ fun SettingsScreen(
                             onCopied = onShowMessage
                         )
                     }
+                }
+
+                // 1b. Recording / Microphone Section
+                val mic = ui.micState
+                val isMicFallback = mic.activeState is ActiveMicState.FallbackToDefault
+                val preferredActive = mic.activeState as? ActiveMicState.PreferredActive
+                val micSubtitle = when {
+                    !hasMicPermission -> "Permission required · Grant microphone access"
+                    mic.activeState is ActiveMicState.FallbackToDefault -> {
+                        val fb = mic.activeState
+                        "${fb.savedName} unavailable · Using ${fb.activeLabel}"
+                    }
+                    preferredActive != null -> {
+                        val dev = preferredActive.device
+                        "${dev.displayName} · ${dev.detailLabel}"
+                    }
+                    mic.activeState is ActiveMicState.SystemDefault -> {
+                        val predicted = mic.activeState.predictedDevice?.displayName
+                        if (!predicted.isNullOrBlank()) "Default · $predicted" else "Default · Automatic"
+                    }
+                    else -> "Default · Automatic"
+                }
+                val micIcon = when {
+                    !hasMicPermission || isMicFallback -> DshIcons.MicOff
+                    preferredActive != null -> iconForMicCategory(preferredActive.device.category)
+                    else -> DshIcons.Mic
+                }
+                val micTintSlot = when {
+                    isMicFallback -> 4
+                    preferredActive != null -> tintSlotForMicCategory(preferredActive.device.category)
+                    else -> 7
+                }
+
+                ListPageCard(
+                    title = "Recording",
+                    footer = if (isRecording) {
+                        "Recording in progress. Changes apply to the next recording."
+                    } else {
+                        "Applies to new lecture recordings. Falls back to default if a saved mic disconnects."
+                    }
+                ) {
+                    ListPageRow(
+                        title = "Microphone",
+                        subtitle = micSubtitle,
+                        leading = {
+                            SettingsIcon(
+                                icon = micIcon,
+                                tintSlot = micTintSlot,
+                                danger = !hasMicPermission
+                            )
+                        },
+                        trailing = when {
+                            !hasMicPermission -> ({ StatusDot(tone = StatusTone.Error, size = 7.dp) })
+                            isMicFallback -> ({ StatusDot(tone = StatusTone.Warn, size = 7.dp) })
+                            else -> null
+                        },
+                        showChevron = true,
+                        onClick = {
+                            if (hasMicPermission) {
+                                showMicPicker = true
+                            } else {
+                                onRequestMicPermission()
+                            }
+                        }
+                    )
                 }
 
                 // 2. Appearance Section
@@ -336,9 +445,13 @@ fun SettingsScreen(
                     },
                     onPick = { pickerLauncher.launch(arrayOf("image/*")) },
                     onClear = {
-                        CustomBackground.clear(context)
-                        CustomBackgroundRevision.bump()
-                        customBackgroundPath = null
+                        scope.launch(Dispatchers.IO) {
+                            CustomBackground.clear(context)
+                            withContext(Dispatchers.Main) {
+                                CustomBackgroundRevision.bump()
+                                customBackgroundPath = null
+                            }
+                        }
                     }
                 )
 
@@ -372,14 +485,12 @@ fun SettingsScreen(
                             placeholder = "https://portal.example.com or share code",
                             mono = true,
                             imeAction = ImeAction.Go,
-                            onImeAction = {
-                                if (scheduleUrl.isNotBlank() && !ui.isSyncing) onSyncSchedule(scheduleUrl.trim())
-                            }
+                            onImeAction = submitScheduleSync
                         )
                         DshPrimaryButton(
                             label = if (ui.isSyncing) "Syncing…" else "Sync schedule",
                             enabled = scheduleUrl.isNotBlank() && !ui.isSyncing,
-                            onClick = { onSyncSchedule(scheduleUrl.trim()) },
+                            onClick = submitScheduleSync,
                             modifier = Modifier.fillMaxWidth()
                         )
                     }
@@ -394,7 +505,7 @@ fun SettingsScreen(
                     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
                         DshTextField(
                             value = templateInput,
-                            onValueChange = { templateInput = it },
+                            onValueChange = { templateInput = it.take(MAX_TEMPLATE_LENGTH) },
                             label = "Filename template",
                             placeholder = AppDefaults.FILENAME_TEMPLATE,
                             mono = true
@@ -442,10 +553,15 @@ fun SettingsScreen(
                                         label = token,
                                         selected = false,
                                         onClick = {
-                                            templateInput = if (templateInput.isBlank()) {
+                                            val next = if (templateInput.isBlank()) {
                                                 token
                                             } else {
                                                 "${templateInput}_$token"
+                                            }
+                                            if (next.length <= MAX_TEMPLATE_LENGTH) {
+                                                templateInput = next
+                                            } else {
+                                                onShowMessage("Filename template cannot exceed $MAX_TEMPLATE_LENGTH characters")
                                             }
                                         }
                                     )
@@ -472,7 +588,7 @@ fun SettingsScreen(
                                 icon = DshIcons.Save,
                                 onClick = {
                                     onSaveFilenameTemplate(
-                                        templateInput.trim().ifBlank { AppDefaults.FILENAME_TEMPLATE },
+                                        templateInput.trim().take(MAX_TEMPLATE_LENGTH).ifBlank { AppDefaults.FILENAME_TEMPLATE },
                                         dateFormatInput.trim().ifBlank { AppDefaults.DATE_FORMAT }
                                     )
                                 },
@@ -558,6 +674,9 @@ fun SettingsScreen(
                                 onClick = {
                                     onInstallUpdate { permIntent ->
                                         runCatching { installPermLauncher.launch(permIntent) }
+                                            .onFailure {
+                                                onShowMessage("Could not open install permission settings")
+                                            }
                                     }
                                 },
                                 modifier = Modifier.fillMaxWidth()
@@ -575,6 +694,19 @@ fun SettingsScreen(
                 }
             }
         }
+    }
+
+    if (showMicPicker) {
+        MicrophonePickerSheet(
+            state = ui.micState,
+            isRecording = isRecording,
+            hasMicPermission = hasMicPermission,
+            onSelectAuto = onSelectAutoMicrophone,
+            onSelectDevice = onSelectMicrophone,
+            onRequestBluetoothPermission = onRequestBluetoothPermission,
+            onRefreshDevices = onRefreshAudioInputs,
+            onDismiss = { showMicPicker = false }
+        )
     }
 }
 
@@ -927,43 +1059,37 @@ private fun BackgroundPickerCard(
     onClear: () -> Unit
 ) {
     val scheme = MaterialTheme.colorScheme
+    val blurLabel = when {
+        blurStrength <= 0.01f -> "Off"
+        blurStrength < 0.35f -> "Light"
+        blurStrength < 0.7f -> "Medium"
+        else -> "Heavy"
+    }
+
     ListPageCard(
         title = "Background",
         footer = if (hasCustomBackground) {
-            "A dark scrim keeps text legible over your photo. The accent still tints it."
+            "A subtle scrim keeps text legible over your photo. The accent still tints it."
         } else {
             "Choose a photo to replace the Mist gradient behind the interface."
         }
     ) {
+        ListPageRow(
+            title = if (hasCustomBackground) "Custom photo" else "Mist gradient",
+            subtitle = if (hasCustomBackground) {
+                "Tap Replace to choose another"
+            } else {
+                "The default backdrop"
+            },
+            leading = { SettingsIcon(icon = DshIcons.AutoAwesome, tintSlot = 2) },
+            showChevron = false
+        )
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 14.dp),
+                .padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                SettingsIcon(icon = DshIcons.AutoAwesome, tintSlot = 2)
-                Spacer(Modifier.size(12.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = if (hasCustomBackground) "Custom photo" else "Mist gradient",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = scheme.onSurface
-                    )
-                    Text(
-                        text = if (hasCustomBackground) {
-                            "Tap Replace to choose another"
-                        } else {
-                            "The default backdrop"
-                        },
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = scheme.onSurfaceVariant
-                    )
-                }
-            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -997,12 +1123,7 @@ private fun BackgroundPickerCard(
                         modifier = Modifier.weight(1f)
                     )
                     Text(
-                        text = when {
-                            blurStrength <= 0.01f -> "Off"
-                            blurStrength < 0.35f -> "Light"
-                            blurStrength < 0.7f -> "Medium"
-                            else -> "Heavy"
-                        },
+                        text = blurLabel,
                         style = MaterialTheme.typography.labelLarge,
                         color = scheme.primary
                     )
@@ -1020,10 +1141,14 @@ private fun BackgroundPickerCard(
                         activeTrackColor = scheme.primary,
                         inactiveTrackColor = scheme.surfaceContainerHighest
                     ),
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .semantics {
+                            contentDescription = "Background blur"
+                            stateDescription = blurLabel
+                        }
                 )
             }
         }
     }
 }
-

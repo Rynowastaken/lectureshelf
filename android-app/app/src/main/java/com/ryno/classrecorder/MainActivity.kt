@@ -14,6 +14,7 @@ import android.view.animation.DecelerateInterpolator
 import androidx.activity.ComponentActivity
 import androidx.core.animation.doOnEnd
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -45,19 +46,25 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.rememberGraphicsLayer
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.semantics.semantics
@@ -70,6 +77,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.ryno.classrecorder.core.PortalScheduleEndpoint
 import com.ryno.classrecorder.core.RecordingRecord
+import com.ryno.classrecorder.service.AndroidAudioInputMonitor
 import com.ryno.classrecorder.ui.MainViewModel
 import com.ryno.classrecorder.ui.components.BackdropVeil
 import com.ryno.classrecorder.ui.components.DshBackdrop
@@ -108,6 +116,9 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         installSplashExitAnimation(splashScreen)
         enableEdgeToEdge()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.isNavigationBarContrastEnforced = false
+        }
         setContent {
             val vm: MainViewModel = viewModel()
             val ui by vm.ui.collectAsStateWithLifecycle()
@@ -155,9 +166,22 @@ fun ClassRecorderApp(vm: MainViewModel = viewModel()) {
         vm.recorderState.map { it.isRecording }.distinctUntilChanged()
     }.collectAsStateWithLifecycle(initialValue = false)
 
+    val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    LaunchedEffect(vm, lifecycleOwner) {
+    var hasMicPermission by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED
+        )
+    }
+
+    LaunchedEffect(vm, lifecycleOwner, context) {
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            hasMicPermission = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            vm.refreshAudioInputs()
             vm.refreshLanIp()
             while (true) {
                 vm.refreshForegroundTick()
@@ -166,43 +190,90 @@ fun ClassRecorderApp(vm: MainViewModel = viewModel()) {
         }
     }
 
-    val context = LocalContext.current
+    DisposableEffect(context, vm) {
+        val unregister = AndroidAudioInputMonitor.registerDeviceCallback(context) {
+            vm.refreshAudioInputs()
+        }
+        onDispose { unregister() }
+    }
+
     val reduced = ClassRecorderTheme.reducedMotion
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val rootBackdropLayer = rememberGraphicsLayer()
 
-    val pagerState = rememberPagerState(initialPage = 0, pageCount = { ROOT_TABS.size })
+    val savedTab by vm.selectedTab.collectAsStateWithLifecycle()
+    val pagerState = rememberPagerState(
+        initialPage = MainViewModel.clampTabIndex(savedTab, ROOT_TABS.size),
+        pageCount = { ROOT_TABS.size }
+    )
+    LaunchedEffect(pagerState) {
+        val target = MainViewModel.clampTabIndex(vm.selectedTab.value, ROOT_TABS.size)
+        if (pagerState.currentPage != target) {
+            pagerState.scrollToPage(target)
+        }
+        snapshotFlow { pagerState.currentPage }
+            .distinctUntilChanged()
+            .collect { page -> vm.selectTab(page) }
+    }
     val pageScrollVeils = remember { mutableStateMapOf(0 to 0f, 1 to 0f, 2 to 0f) }
 
-    var showSettings by remember { mutableStateOf(false) }
-    var activePlaybackId by remember { mutableStateOf<String?>(null) }
+    var showSettings by rememberSaveable { mutableStateOf(false) }
+    var activePlaybackId by rememberSaveable { mutableStateOf<String?>(null) }
     var lastPlaybackSnapshot by remember { mutableStateOf<RecordingRecord?>(null) }
 
     val playbackRecording = remember(activePlaybackId, ui.recordings) {
         activePlaybackId?.let { id -> ui.recordings.find { it.id == id } }
     }
-    LaunchedEffect(playbackRecording) {
+    LaunchedEffect(playbackRecording, ui.recordingsLoaded) {
         if (playbackRecording != null) {
             lastPlaybackSnapshot = playbackRecording
-        } else if (activePlaybackId != null) {
+        } else if (MainViewModel.shouldClearActivePlayback(
+                activePlaybackId = activePlaybackId,
+                resolvedRecordingPresent = false,
+                recordingsLoaded = ui.recordingsLoaded
+            )
+        ) {
             activePlaybackId = null
         }
     }
 
     val overlayOpen = playbackRecording != null || showSettings
 
-    var hasMicPermission by remember {
-        mutableStateOf(
-            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
-                PackageManager.PERMISSION_GRANTED
+    // Registered before HorizontalPager and PushScreenOverlay so child BackHandlers
+    // (Library multi-select, ModalBottomSheet/AppSheet, and AppPage PredictiveBackHandler)
+    // always take priority over returning to the Recorder tab.
+    BackHandler(
+        enabled = MainViewModel.shouldInterceptRootBack(
+            currentTab = pagerState.currentPage,
+            overlayOpen = overlayOpen
         )
+    ) {
+        vm.selectTab(MainViewModel.DEFAULT_TAB_INDEX)
+        scope.launch {
+            pagerState.animateScrollToPage(
+                page = MainViewModel.DEFAULT_TAB_INDEX,
+                animationSpec = DshMotion.quickTween(reduced)
+            )
+        }
     }
 
     val permLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { grants ->
-        hasMicPermission = grants[Manifest.permission.RECORD_AUDIO] == true
+    ) { _ ->
+        hasMicPermission = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        vm.refreshAudioInputs()
+    }
+    val bluetoothPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        vm.refreshAudioInputs()
+        if (!granted) {
+            vm.showMessage("Bluetooth permission denied · Using default mic")
+        }
     }
     val timetablePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri?.let(vm::importSchedule)
@@ -237,6 +308,12 @@ fun ClassRecorderApp(vm: MainViewModel = viewModel()) {
         permLauncher.launch(perms.toTypedArray())
     }
 
+    fun requestBluetoothPermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            bluetoothPermLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
+        }
+    }
+
     LaunchedEffect(ui.statusMessage) {
         ui.statusMessage?.let { msg ->
             snackbarHostState.showSnackbar(msg)
@@ -244,9 +321,16 @@ fun ClassRecorderApp(vm: MainViewModel = viewModel()) {
         }
     }
 
+    val density = LocalDensity.current
     val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-    val chromeBarHeight = 56.dp
+    val minChromeBarHeight = 56.dp
+    var measuredChromeBarHeightPx by remember { mutableIntStateOf(0) }
+    val chromeBarHeight = if (measuredChromeBarHeightPx > 0) {
+        maxOf(minChromeBarHeight, with(density) { measuredChromeBarHeightPx.toDp() })
+    } else {
+        minChromeBarHeight
+    }
     val topReserved = statusTop + chromeBarHeight
 
     val currentVeilAlpha = pageScrollVeils[pagerState.currentPage] ?: 0f
@@ -285,12 +369,17 @@ fun ClassRecorderApp(vm: MainViewModel = viewModel()) {
                             recorderState = vm.recorderState,
                             hasMicPermission = hasMicPermission,
                             onRequestMicPermission = ::requestPermissions,
+                            onRequestBluetoothPermission = ::requestBluetoothPermission,
+                            onSelectAutoMicrophone = vm::selectAutoMicrophone,
+                            onSelectMicrophone = vm::selectMicrophone,
+                            onRefreshAudioInputs = vm::refreshAudioInputs,
                             onStartRecording = vm::startRecording,
                             onStopRecording = vm::stopRecording,
                             onDiscardRecording = vm::discardRecording,
                             onTogglePause = vm::togglePause,
                             onSelectCourseOverride = vm::selectCourseOverride,
                             onOpenSchedule = {
+                                vm.selectTab(1)
                                 scope.launch {
                                     pagerState.animateScrollToPage(1, animationSpec = DshMotion.standardTween(reduced))
                                 }
@@ -310,8 +399,12 @@ fun ClassRecorderApp(vm: MainViewModel = viewModel()) {
                             onRecordCourse = { course, slot ->
                                 if (hasMicPermission) {
                                     vm.startRecordingForCourse(course, slot)
+                                    vm.selectTab(MainViewModel.DEFAULT_TAB_INDEX)
                                     scope.launch {
-                                        pagerState.animateScrollToPage(0, animationSpec = DshMotion.standardTween(reduced))
+                                        pagerState.animateScrollToPage(
+                                            MainViewModel.DEFAULT_TAB_INDEX,
+                                            animationSpec = DshMotion.standardTween(reduced)
+                                        )
                                     }
                                 } else {
                                     requestPermissions()
@@ -325,6 +418,7 @@ fun ClassRecorderApp(vm: MainViewModel = viewModel()) {
                             isActiveTab = pagerState.currentPage == 2 && !overlayOpen && !isRecording,
                             onToggleMcp = vm::toggleMcpServer,
                             onDeleteRecording = vm::deleteRecording,
+                            onDeleteRecordings = vm::deleteRecordings,
                             onCombineRecordings = vm::combineRecordings,
                             onPrepareExport = vm::prepareExport,
                             onExportToUri = vm::exportRecordings,
@@ -341,60 +435,68 @@ fun ClassRecorderApp(vm: MainViewModel = viewModel()) {
 
                 BackdropVeil(
                     fromTop = true,
-                    solidHeight = statusTop,
+                    solidHeight = topReserved,
                     feather = 28.dp,
                     alpha = currentVeilAlpha,
                     modifier = Modifier.align(Alignment.TopCenter)
                 )
 
-                CompositionLocalProvider(LocalBackdropLayer provides rootBackdropLayer) {
-                    Row(
-                        modifier = Modifier
-                            .align(Alignment.TopCenter)
-                            .padding(top = statusTop)
-                            .fillMaxWidth()
-                            .defaultMinSize(minHeight = chromeBarHeight)
-                            .padding(
-                                start = AppSpace.floatInset + startInset,
-                                end = AppSpace.floatInset + endInset,
-                                top = 4.dp,
-                                bottom = 4.dp
-                            ),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        SegmentedPill(
-                            segments = ROOT_TABS,
-                            selected = pagerState.currentPage,
-                            onSelect = { targetPage ->
-                                scope.launch {
-                                    pagerState.animateScrollToPage(
-                                        page = targetPage,
-                                        animationSpec = DshMotion.quickTween(reduced)
-                                    )
-                                }
-                            },
-                            chromeGlass = true,
-                            pagerState = pagerState,
-                            modifier = Modifier.weight(1f)
-                        )
-
-                        Spacer(Modifier.width(8.dp))
-
-                        GlassIconButton(
-                            icon = DshIcons.Settings,
-                            contentDescription = "Settings",
-                            onClick = {
-                                vm.refreshLanIp()
-                                showSettings = true
-                            },
-                            tier = GlassTier.Chrome,
-                            badgeTone = when {
-                                ui.updateState.availableUpdate != null -> StatusTone.Busy
-                                ui.mcpStatus.running -> StatusTone.Ok
-                                else -> null
-                            }
-                        )
+                Row(
+                    modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = statusTop)
+                    .fillMaxWidth()
+                    .defaultMinSize(minHeight = minChromeBarHeight)
+                    .onSizeChanged { sz ->
+                        if (sz.height > 0 && sz.height != measuredChromeBarHeightPx) {
+                            measuredChromeBarHeightPx = sz.height
+                        }
                     }
+                    .padding(
+                        start = AppSpace.floatInset + startInset,
+                        end = AppSpace.floatInset + endInset,
+                        top = 4.dp,
+                        bottom = 4.dp
+                    ),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    SegmentedPill(
+                        segments = ROOT_TABS,
+                        selected = pagerState.currentPage,
+                        onSelect = { targetPage ->
+                            vm.selectTab(targetPage)
+                            scope.launch {
+                                pagerState.animateScrollToPage(
+                                    page = targetPage,
+                                    animationSpec = DshMotion.quickTween(reduced)
+                                )
+                            }
+                        },
+                        chromeGlass = true,
+                        pagerState = pagerState,
+                        modifier = Modifier.weight(1f)
+                    )
+
+                    Spacer(Modifier.width(8.dp))
+
+                    GlassIconButton(
+                        icon = DshIcons.Settings,
+                        contentDescription = when {
+                            ui.updateState.availableUpdate != null -> "Settings, update available"
+                            ui.mcpStatus.running -> "Settings, MCP server running"
+                            else -> "Settings"
+                        },
+                        onClick = {
+                            vm.refreshLanIp()
+                            showSettings = true
+                        },
+                        tier = GlassTier.Chrome,
+                        badgeTone = when {
+                            ui.updateState.availableUpdate != null -> StatusTone.Busy
+                            ui.mcpStatus.running -> StatusTone.Ok
+                            else -> null
+                        }
+                    )
                 }
             }
 
@@ -421,7 +523,14 @@ fun ClassRecorderApp(vm: MainViewModel = viewModel()) {
             PushScreenOverlay(visible = showSettings, reduced = reduced) {
                 SettingsScreen(
                     ui = ui,
+                    isRecording = isRecording,
+                    hasMicPermission = hasMicPermission,
                     onDismiss = { showSettings = false },
+                    onRequestMicPermission = ::requestPermissions,
+                    onRequestBluetoothPermission = ::requestBluetoothPermission,
+                    onSelectAutoMicrophone = vm::selectAutoMicrophone,
+                    onSelectMicrophone = vm::selectMicrophone,
+                    onRefreshAudioInputs = vm::refreshAudioInputs,
                     onSelectThemeMode = vm::setThemeMode,
                     onSelectAccentId = vm::setAccentId,
                     onSaveFilenameTemplate = vm::saveFilenameTemplate,
@@ -429,30 +538,35 @@ fun ClassRecorderApp(vm: MainViewModel = viewModel()) {
                     onToggleMcp = vm::toggleMcpServer,
                     onCheckUpdates = { vm.checkForUpdates(manual = true) },
                     onInstallUpdate = vm::downloadAndInstallUpdate,
-                    onShowMessage = vm::showMessage
+                    onShowMessage = vm::showMessage,
+                    onOpenPortalSignIn = { endpoint -> openPortalSync(endpoint.url) }
                 )
             }
 
-            SnackbarHost(
-                hostState = snackbarHostState,
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(
-                        start = AppSpace.gutter + startInset,
-                        end = AppSpace.gutter + endInset,
-                        bottom = navBottom + if (overlayOpen) 24.dp else 88.dp
-                    )
-            ) { data ->
-                GlassSurface(
-                    tier = GlassTier.Chrome,
-                    shape = AppShape.radiusLg,
-                    contentPadding = PaddingValues(horizontal = 18.dp, vertical = 12.dp)
-                ) {
-                    Text(
-                        text = data.visuals.message,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
+            CompositionLocalProvider(
+                LocalBackdropLayer provides if (!overlayOpen) rootBackdropLayer else null
+            ) {
+                SnackbarHost(
+                    hostState = snackbarHostState,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(
+                            start = AppSpace.gutter + startInset,
+                            end = AppSpace.gutter + endInset,
+                            bottom = navBottom + if (overlayOpen) 24.dp else 104.dp
+                        )
+                ) { data ->
+                    GlassSurface(
+                        tier = GlassTier.Chrome,
+                        shape = AppShape.radiusLg,
+                        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 12.dp)
+                    ) {
+                        Text(
+                            text = data.visuals.message,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
                 }
             }
         }

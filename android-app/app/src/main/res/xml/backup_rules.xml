@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Allow benign appearance preferences (dsh_appearance.xml) while excluding
+    sensitive app data (WebView cookies/cache, SQLite DB, audio recordings,
+    and MCP/microphone/schedule preferences).
+-->
+<full-backup-content>
+    <exclude domain="root" path="app_webview" />
+    <exclude domain="file" path="class_recorder.db" />
+    <exclude domain="file" path="class_recorder.db-wal" />
+    <exclude domain="file" path="class_recorder.db-shm" />
+    <exclude domain="database" path="class_recorder.db" />
+    <exclude domain="file" path="Recordings" />
+    <exclude domain="external" path="Recordings" />
+    <exclude domain="sharedpref" path="mcp_preferences.xml" />
+    <exclude domain="sharedpref" path="microphone_preferences.xml" />
+    <exclude domain="sharedpref" path="schedule_preferences.xml" />
+</full-backup-content>

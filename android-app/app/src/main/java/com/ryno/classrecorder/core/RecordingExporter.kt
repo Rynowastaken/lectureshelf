@@ -1,13 +1,16 @@
 package com.ryno.classrecorder.core
 
+import android.content.ContentResolver
 import android.content.Context
 import android.net.Uri
+import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import com.ryno.classrecorder.ui.screens.UiFormatters
 import org.json.JSONArray
 import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileInputStream
+import java.io.IOException
 import java.io.OutputStream
 import java.util.zip.CRC32
 import java.util.zip.ZipEntry
@@ -40,6 +43,37 @@ object RecordingExporter {
 
     private const val IO_BUFFER_BYTES = 256 * 1024
 
+    internal fun isPathWithinAllowedRoots(file: File, allowedRoots: List<File>): Boolean {
+        if (allowedRoots.isEmpty()) return false
+        val canonicalFile = runCatching { file.canonicalFile }.getOrNull() ?: return false
+        val targetPath = canonicalFile.path
+        return allowedRoots.any { root ->
+            val canonicalRoot = runCatching { root.canonicalFile }.getOrNull() ?: return@any false
+            val rootPath = canonicalRoot.path
+            val prefix = if (rootPath.endsWith(File.separator)) rootPath else rootPath + File.separator
+            targetPath == rootPath || targetPath.startsWith(prefix)
+        }
+    }
+
+    private fun allowedStorageRoots(context: Context): List<File> =
+        listOfNotNull(context.filesDir, context.getExternalFilesDir(null))
+
+    private fun openTruncatingOutputStream(resolver: ContentResolver, destUri: Uri): OutputStream? {
+        runCatching { resolver.openOutputStream(destUri, "rwt") }.getOrNull()?.let { return it }
+        runCatching { resolver.openOutputStream(destUri, "wt") }.getOrNull()?.let { return it }
+        val pfd = runCatching { resolver.openFileDescriptor(destUri, "rw") }.getOrNull()
+            ?: runCatching { resolver.openFileDescriptor(destUri, "w") }.getOrNull()
+            ?: return null
+        return try {
+            val stream = ParcelFileDescriptor.AutoCloseOutputStream(pfd)
+            runCatching { stream.channel.truncate(0L) }
+            stream
+        } catch (_: Throwable) {
+            runCatching { pfd.close() }
+            null
+        }
+    }
+
     fun exportSingleAudioToUri(
         context: Context,
         destUri: Uri,
@@ -47,15 +81,25 @@ object RecordingExporter {
         onProgress: (ExportProgress) -> Unit = {}
     ): ExportResult {
         val resolver = context.contentResolver
+        if (recording.status == "recording") {
+            runCatching { DocumentsContract.deleteDocument(resolver, destUri) }
+            return ExportResult.Failure("Cannot export a recording that is still in progress")
+        }
+
         val file = File(recording.filePath)
+        if (!isPathWithinAllowedRoots(file, allowedStorageRoots(context))) {
+            runCatching { DocumentsContract.deleteDocument(resolver, destUri) }
+            return ExportResult.Failure("Audio file path is outside allowed app storage")
+        }
         if (!file.exists() || !file.isFile) {
             runCatching { DocumentsContract.deleteDocument(resolver, destUri) }
             return ExportResult.Failure("Audio file not found on disk")
         }
 
-        val os = runCatching { resolver.openOutputStream(destUri, "wt") }.getOrNull()
-            ?: runCatching { resolver.openOutputStream(destUri) }.getOrNull()
-            ?: return ExportResult.Failure("Failed to open destination file")
+        val os = openTruncatingOutputStream(resolver, destUri) ?: run {
+            runCatching { DocumentsContract.deleteDocument(resolver, destUri) }
+            return ExportResult.Failure("Failed to open destination file")
+        }
 
         val courseLabel = recording.courseName.ifBlank { "Uncategorized" }
         return try {
@@ -96,19 +140,27 @@ object RecordingExporter {
         onProgress: (ExportProgress) -> Unit = {}
     ): ExportResult {
         val resolver = context.contentResolver
-        val existingPairs = recordings.mapNotNull { rec ->
-            val f = File(rec.filePath)
-            if (f.exists() && f.isFile) rec to f else null
+        val exportable = recordings.filter { it.status != "recording" }
+        if (exportable.isEmpty()) {
+            runCatching { DocumentsContract.deleteDocument(resolver, destUri) }
+            return ExportResult.Failure("No completed recordings available to export")
         }
-        val missingCount = recordings.size - existingPairs.size
+
+        val allowedRoots = allowedStorageRoots(context)
+        val existingPairs = exportable.mapNotNull { rec ->
+            val f = File(rec.filePath)
+            if (isPathWithinAllowedRoots(f, allowedRoots) && f.exists() && f.isFile) rec to f else null
+        }
+        val missingCount = exportable.size - existingPairs.size
         if (existingPairs.isEmpty()) {
             runCatching { DocumentsContract.deleteDocument(resolver, destUri) }
             return ExportResult.Failure("No audio files found on disk to export")
         }
 
-        val os = runCatching { resolver.openOutputStream(destUri, "wt") }.getOrNull()
-            ?: runCatching { resolver.openOutputStream(destUri) }.getOrNull()
-            ?: return ExportResult.Failure("Failed to open destination file")
+        val os = openTruncatingOutputStream(resolver, destUri) ?: run {
+            runCatching { DocumentsContract.deleteDocument(resolver, destUri) }
+            return ExportResult.Failure("Failed to open destination file")
+        }
 
         return try {
             os.use { stream ->
@@ -169,6 +221,11 @@ object RecordingExporter {
                         if (read <= 0) break
                         zos.write(buffer, 0, read)
                         remaining -= read
+                    }
+                    if (remaining != 0L) {
+                        throw IOException(
+                            "Audio file truncated during export: ${file.name} ($remaining bytes remaining)"
+                        )
                     }
                 }
                 zos.closeEntry()

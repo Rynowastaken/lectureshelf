@@ -58,11 +58,12 @@ import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.ryno.classrecorder.core.ExportProgress
 import com.ryno.classrecorder.core.RecordingMerger
 import com.ryno.classrecorder.core.RecordingRecord
@@ -83,11 +84,11 @@ import com.ryno.classrecorder.ui.components.GlassSurface
 import com.ryno.classrecorder.ui.components.ListCardDivider
 import com.ryno.classrecorder.ui.components.ListPageCard
 import com.ryno.classrecorder.ui.components.ListPageRow
-import com.ryno.classrecorder.ui.components.SettingsSwitchTile
 import com.ryno.classrecorder.ui.components.LocalBackdropLayer
 import com.ryno.classrecorder.ui.components.QuietTagPill
 import com.ryno.classrecorder.ui.components.SearchCapsule
 import com.ryno.classrecorder.ui.components.SettingsIcon
+import com.ryno.classrecorder.ui.components.SettingsSwitchTile
 import com.ryno.classrecorder.ui.components.SheetGroup
 import com.ryno.classrecorder.ui.components.rememberSafeSideInsets
 import com.ryno.classrecorder.ui.theme.AppShape
@@ -95,9 +96,10 @@ import com.ryno.classrecorder.ui.theme.AppSpace
 import com.ryno.classrecorder.ui.theme.ClassRecorderTheme
 import com.ryno.classrecorder.ui.theme.DshMotion
 import com.ryno.classrecorder.ui.theme.GlassTier
-import com.ryno.classrecorder.ui.theme.StatusTone
 import com.ryno.classrecorder.ui.theme.tabular
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -109,8 +111,9 @@ import java.io.File
 fun LibraryScreen(
     ui: MainUiState,
     isActiveTab: Boolean = true,
-    onToggleMcp: () -> Unit,
+    onToggleMcp: () -> Unit = {},
     onDeleteRecording: (String) -> Unit,
+    onDeleteRecordings: ((Collection<String>) -> Unit)? = null,
     onCombineRecordings: (List<RecordingRecord>, Boolean, () -> Unit) -> Unit = { _, _, _ -> },
     onPrepareExport: (ExportTarget, ExportFormat) -> Unit = { _, _ -> },
     onExportToUri: (Uri, () -> Unit) -> Unit = { _, _ -> },
@@ -128,6 +131,7 @@ fun LibraryScreen(
     var selectedCourse by remember { mutableStateOf<String?>(null) }
     var playingId by remember { mutableStateOf<String?>(null) }
     var mediaPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
+    var playbackJob by remember { mutableStateOf<Job?>(null) }
 
     var showExportSheet by remember { mutableStateOf(false) }
     var showCombineSheet by remember { mutableStateOf(false) }
@@ -136,17 +140,22 @@ fun LibraryScreen(
     var selectionMode by remember { mutableStateOf(false) }
     var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     val exportProgress = ui.exportProgress
-    val isExporting = exportProgress != null || ui.isCombining
 
     fun stopInlinePlayer() {
-        runCatching {
-            mediaPlayer?.let { mp ->
-                if (mp.isPlaying) mp.stop()
-                mp.release()
-            }
-        }
+        playbackJob?.cancel()
+        playbackJob = null
+        val mp = mediaPlayer
         mediaPlayer = null
         playingId = null
+        runCatching {
+            mp?.let {
+                it.setOnPreparedListener(null)
+                it.setOnCompletionListener(null)
+                it.setOnErrorListener(null)
+                if (it.isPlaying) it.stop()
+                it.release()
+            }
+        }
     }
 
     DisposableEffect(Unit) {
@@ -156,6 +165,16 @@ fun LibraryScreen(
     LaunchedEffect(isActiveTab) {
         if (!isActiveTab) {
             stopInlinePlayer()
+        }
+    }
+
+    LaunchedEffect(ui.recordings) {
+        if (selectedIds.isNotEmpty()) {
+            val validIds = ui.recordings.mapTo(HashSet(ui.recordings.size)) { it.id }
+            val pruned = selectedIds.filterTo(LinkedHashSet()) { it in validIds }
+            if (pruned.size != selectedIds.size) {
+                selectedIds = pruned
+            }
         }
     }
 
@@ -251,32 +270,55 @@ fun LibraryScreen(
             return
         }
         stopInlinePlayer()
-        scope.launch {
+        playbackJob = scope.launch {
             val exists = withContext(Dispatchers.IO) { File(rec.filePath).exists() }
+            if (!isActive) return@launch
             if (!exists) {
                 onShowMessage("Audio file not found on disk")
                 return@launch
             }
+            var created: MediaPlayer? = null
             runCatching {
-                val mp = MediaPlayer().apply {
+                val mp = MediaPlayer()
+                created = mp
+                mp.apply {
                     setDataSource(rec.filePath)
-                    setOnPreparedListener { it.start() }
-                    setOnCompletionListener {
-                        playingId = null
-                        runCatching { release() }
-                        mediaPlayer = null
+                    setOnPreparedListener { prepared ->
+                        if (mediaPlayer === prepared) {
+                            prepared.start()
+                        } else {
+                            runCatching { prepared.release() }
+                        }
                     }
-                    setOnErrorListener { _, _, _ ->
-                        stopInlinePlayer()
-                        onShowMessage("Unable to play recording")
+                    setOnCompletionListener { completed ->
+                        if (mediaPlayer === completed) {
+                            playingId = null
+                            mediaPlayer = null
+                        }
+                        runCatching { completed.release() }
+                    }
+                    setOnErrorListener { failed, _, _ ->
+                        if (mediaPlayer === failed) {
+                            stopInlinePlayer()
+                            onShowMessage("Unable to play recording")
+                        } else {
+                            runCatching { failed.release() }
+                        }
                         true
                     }
                     prepareAsync()
                 }
+                if (!isActive) {
+                    runCatching { mp.release() }
+                    return@launch
+                }
                 mediaPlayer = mp
                 playingId = rec.id
             }.onFailure {
-                stopInlinePlayer()
+                runCatching { created?.release() }
+                if (mediaPlayer === created) {
+                    stopInlinePlayer()
+                }
                 onShowMessage("Unable to play recording")
             }
         }
@@ -320,18 +362,20 @@ fun LibraryScreen(
         ) {
             item(key = "library_toolbar") {
                 if (selectionMode) {
+                    val allSelected = filtered.isNotEmpty() && filtered.all { it.id in selectedIds }
                     SelectionHeaderRow(
                         selectedCount = selectedIds.size,
-                        allSelected = filtered.isNotEmpty() && selectedIds.size >= filtered.size,
+                        allSelected = allSelected,
                         onCancel = {
                             selectionMode = false
                             selectedIds = emptySet()
                         },
                         onToggleAll = {
-                            selectedIds = if (selectedIds.size >= filtered.size) {
-                                emptySet()
+                            val filteredIds = filtered.mapTo(HashSet(filtered.size)) { it.id }
+                            selectedIds = if (allSelected) {
+                                selectedIds - filteredIds
                             } else {
-                                filtered.map { it.id }.toSet()
+                                selectedIds + filteredIds
                             }
                         }
                     )
@@ -570,10 +614,10 @@ fun LibraryScreen(
                 showDeleteConfirm = false
                 selectionMode = false
                 selectedIds = emptySet()
-                toDelete.forEach { id ->
-                    if (playingId == id) stopInlinePlayer()
-                    onDeleteRecording(id)
+                if (playingId != null && playingId in toDelete) {
+                    stopInlinePlayer()
                 }
+                onDeleteRecordings?.invoke(toDelete) ?: toDelete.forEach(onDeleteRecording)
             },
             onDismiss = { showDeleteConfirm = false }
         )
@@ -643,9 +687,19 @@ private fun RecordingLibraryRow(
         modifier = Modifier
             .fillMaxWidth()
             .defaultMinSize(minHeight = 68.dp)
+            .semantics {
+                if (selectionMode) selected = isSelected
+                if (isPlaying) stateDescription = "Playing preview"
+            }
             .combinedClickable(
                 onClick = onRowClick,
-                onLongClick = onRowLongClick
+                onClickLabel = if (selectionMode) {
+                    if (isSelected) "Deselect recording" else "Select recording"
+                } else {
+                    "Open playback"
+                },
+                onLongClick = onRowLongClick,
+                onLongClickLabel = "Select recording"
             )
             .padding(start = 16.dp, top = 10.dp, end = 8.dp, bottom = 10.dp),
         verticalAlignment = Alignment.CenterVertically
@@ -672,13 +726,13 @@ private fun RecordingLibraryRow(
                     modifier = Modifier
                         .size(36.dp)
                         .clip(CircleShape)
-                        .background(dsh.dangerContainer),
+                        .background(scheme.primaryContainer),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         imageVector = DshIcons.GraphicEq,
                         contentDescription = null,
-                        tint = dsh.onDangerContainer,
+                        tint = scheme.onPrimaryContainer,
                         modifier = Modifier.size(18.dp)
                     )
                 }
@@ -707,11 +761,7 @@ private fun RecordingLibraryRow(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     text = courseTitle,
-                    style = MaterialTheme.typography.bodyLarge.copy(
-                        fontSize = 15.sp,
-                        lineHeight = 21.sp,
-                        fontWeight = FontWeight.SemiBold
-                    ),
+                    style = MaterialTheme.typography.titleMedium,
                     color = scheme.onSurface,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -760,7 +810,7 @@ private fun RecordingLibraryRow(
                 Icon(
                     imageVector = if (isPlaying) DshIcons.Stop else DshIcons.PlayArrow,
                     contentDescription = if (isPlaying) "Stop preview" else "Preview audio",
-                    tint = if (isPlaying) dsh.danger else scheme.onSurfaceVariant,
+                    tint = if (isPlaying) scheme.primary else scheme.onSurfaceVariant,
                     modifier = Modifier.size(22.dp)
                 )
             }
@@ -784,7 +834,7 @@ private fun SelectionDock(
     val isSingle = selectedCount == 1
     val canCombine = selectedCount >= 2
     val exportLabel = when {
-        exportProgress == null -> if (isSingle) "Export (.m4a)" else if (canCombine) "Export" else "Export (.zip)"
+        exportProgress == null -> if (isSingle) "Export (.m4a)" else "Export (.zip)"
         exportProgress.totalFiles > 1 ->
             "Exporting ${exportProgress.completedFiles}/${exportProgress.totalFiles}…"
         else -> "Exporting…"
@@ -818,8 +868,9 @@ private fun SelectionDock(
                 GlassIconButton(
                     icon = DshIcons.DeleteOutline,
                     contentDescription = "Delete $selectedCount selected",
-                    iconTint = dsh.danger,
-                    onClick = { if (!isBusy) onDeleteSelected() },
+                    iconTint = if (isBusy) dsh.textDisabled else dsh.danger,
+                    enabled = !isBusy,
+                    onClick = onDeleteSelected,
                     tier = GlassTier.Pill
                 )
             } else {
@@ -853,6 +904,8 @@ private fun CombineRecordingsSheet(
     var ordered by remember(initialOrder) { mutableStateOf(initialOrder) }
     var deleteOriginals by remember { mutableStateOf(false) }
     val totalDurationMs = remember(ordered) { ordered.sumOf { it.durationMs.coerceAtLeast(0L) } }
+    val scheme = MaterialTheme.colorScheme
+    val dsh = ClassRecorderTheme.dshColors
 
     AppSheet(
         onDismiss = onDismiss,
@@ -872,6 +925,48 @@ private fun CombineRecordingsSheet(
                         title = "${idx + 1}. $course",
                         subtitle = UiFormatters.formatTimestamp(rec.startedAt),
                         meta = UiFormatters.formatDuration(rec.durationMs),
+                        trailing = if (ordered.size > 2) {
+                            {
+                                val canMoveUp = !isCombining && idx > 0
+                                val canMoveDown = !isCombining && idx < ordered.lastIndex
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    GlassIconButton(
+                                        icon = DshIcons.ExpandLess,
+                                        contentDescription = "Move $course up",
+                                        enabled = canMoveUp,
+                                        onClick = {
+                                            if (idx > 0) {
+                                                val next = ordered.toMutableList()
+                                                val item = next.removeAt(idx)
+                                                next.add(idx - 1, item)
+                                                ordered = next
+                                            }
+                                        },
+                                        tier = GlassTier.Pill,
+                                        visualSize = 36.dp,
+                                        iconSize = 18.dp,
+                                        iconTint = if (canMoveUp) scheme.onSurface else dsh.textDisabled
+                                    )
+                                    GlassIconButton(
+                                        icon = DshIcons.ExpandMore,
+                                        contentDescription = "Move $course down",
+                                        enabled = canMoveDown,
+                                        onClick = {
+                                            if (idx < ordered.lastIndex) {
+                                                val next = ordered.toMutableList()
+                                                val item = next.removeAt(idx)
+                                                next.add(idx + 1, item)
+                                                ordered = next
+                                            }
+                                        },
+                                        tier = GlassTier.Pill,
+                                        visualSize = 36.dp,
+                                        iconSize = 18.dp,
+                                        iconTint = if (canMoveDown) scheme.onSurface else dsh.textDisabled
+                                    )
+                                }
+                            }
+                        } else null,
                         showChevron = false
                     )
                 }
@@ -929,7 +1024,7 @@ private fun ExportRecordingsSheet(
     val scheme = MaterialTheme.colorScheme
     val isExporting = exportProgress != null
     val primaryLabel = when {
-        exportProgress == null -> if (totalCount == 1) "Export recording (.m4a)" else "Export all ($totalCount · .zip)"
+        exportProgress == null -> if (totalCount == 1) "Export (.m4a)" else "Export all ($totalCount · .zip)"
         exportProgress.totalFiles > 1 ->
             "Exporting ${exportProgress.completedFiles}/${exportProgress.totalFiles}…"
         else -> "Exporting…"

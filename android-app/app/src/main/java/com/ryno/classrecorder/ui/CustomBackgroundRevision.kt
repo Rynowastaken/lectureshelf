@@ -3,6 +3,8 @@ package com.ryno.classrecorder.ui
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.Snapshot
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Bumped whenever the custom background is set or cleared.
@@ -12,10 +14,26 @@ import androidx.compose.runtime.setValue
  * pick up a new wallpaper immediately instead of after a restart.
  */
 object CustomBackgroundRevision {
+    private val counter = AtomicInteger(0)
+
     var value by mutableIntStateOf(0)
         private set
 
-    fun bump() { value++ }
+    /**
+     * Thread-safely increments the revision counter and publishes the updated
+     * Compose snapshot state so calls from any thread trigger recomposition
+     * without lost updates.
+     */
+    fun bump() {
+        val next = counter.incrementAndGet()
+        synchronized(this) {
+            Snapshot.withMutableSnapshot {
+                if (next > value) {
+                    value = next
+                }
+            }
+        }
+    }
 }
 
 /**

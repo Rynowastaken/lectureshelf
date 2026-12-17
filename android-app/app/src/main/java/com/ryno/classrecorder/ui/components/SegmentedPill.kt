@@ -53,6 +53,8 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.rememberTextMeasurer
@@ -64,6 +66,7 @@ import androidx.compose.ui.unit.sp
 import com.ryno.classrecorder.ui.theme.ClassRecorderTheme
 import com.ryno.classrecorder.ui.theme.DshMotion
 import com.ryno.classrecorder.ui.theme.GlassTier
+import com.ryno.classrecorder.ui.theme.tabular
 import kotlin.math.roundToInt
 
 data class PillSegment<T>(
@@ -289,7 +292,7 @@ fun <T> SegmentedPill(
                             style = baseLabelStyle.copy(
                                 fontSize = fittedFontSp,
                                 fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal
-                            ),
+                            ).tabular(),
                             color = labelColor,
                             maxLines = 1,
                             softWrap = false,
@@ -352,9 +355,13 @@ fun CapsuleChoiceChip(
 
     Box(
         modifier = modifier
-            .sizeIn(minHeight = 48.dp)
+            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
             .clip(CircleShape)
-            .clickable(role = Role.RadioButton, onClick = onClick),
+            .selectable(
+                selected = selected,
+                role = Role.RadioButton,
+                onClick = onClick
+            ),
         contentAlignment = Alignment.Center
     ) {
         Row(
@@ -379,7 +386,7 @@ fun CapsuleChoiceChip(
                 style = MaterialTheme.typography.labelLarge.copy(
                     fontSize = 13.sp,
                     fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
-                ),
+                ).tabular(),
                 color = fg,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
@@ -446,7 +453,9 @@ fun SearchCapsule(
                 cursorBrush = SolidColor(scheme.primary),
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                 keyboardActions = KeyboardActions(onSearch = { focusManager.clearFocus() }),
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .semantics { contentDescription = hint }
             )
         }
         if (query.isNotEmpty()) {

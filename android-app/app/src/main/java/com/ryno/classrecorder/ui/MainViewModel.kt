@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
 import com.ryno.classrecorder.core.AppDefaults
 import com.ryno.classrecorder.core.AppRecordingBridge
@@ -17,6 +18,7 @@ import com.ryno.classrecorder.core.ExportResult
 import com.ryno.classrecorder.core.InstallLaunchResult
 import com.ryno.classrecorder.core.JsonModels
 import com.ryno.classrecorder.core.McpStatus
+import com.ryno.classrecorder.core.MicrophonePreferences
 import com.ryno.classrecorder.core.PromotionGrant
 import com.ryno.classrecorder.core.RecordingExporter
 import com.ryno.classrecorder.core.RecordingFailsafe
@@ -25,9 +27,16 @@ import com.ryno.classrecorder.core.RecordingRecord
 import com.ryno.classrecorder.core.RustCore
 import com.ryno.classrecorder.core.UnifiedSchedule
 import com.ryno.classrecorder.core.UpdateCheckResult
+import com.ryno.classrecorder.core.audio.AudioInputDevice
+import com.ryno.classrecorder.core.audio.AudioInputMatcher
+import com.ryno.classrecorder.core.audio.AudioInputSelection
+import com.ryno.classrecorder.core.audio.MicUiSnapshot
+import com.ryno.classrecorder.service.AndroidAudioInputMonitor
 import com.ryno.classrecorder.service.RecordingService
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -38,6 +47,9 @@ import java.io.File
 import java.io.IOException
 import java.net.Inet4Address
 import java.net.NetworkInterface
+import java.net.URI
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 enum class ExportFormat {
@@ -65,6 +77,7 @@ data class MainUiState(
     val currentClass: CurrentClassMatch? = null,
     val selectedCourseOverride: CourseSlot? = null,
     val recordings: List<RecordingRecord> = emptyList(),
+    val recordingsLoaded: Boolean = false,
     val mcpStatus: McpStatus = McpStatus(false, AppDefaults.MCP_PORT, emptyList()),
     val lanIp: String = "127.0.0.1",
     val scheduleSourceInput: String = AppDefaults.SCHEDULE_URL,
@@ -72,6 +85,7 @@ data class MainUiState(
     val dateFormat: String = AppDefaults.DATE_FORMAT,
     val themeMode: DshThemeMode = DshThemeMode.SYSTEM,
     val accentId: String = "mist",
+    val micState: MicUiSnapshot = MicUiSnapshot(),
     val isSyncing: Boolean = false,
     val isCombining: Boolean = false,
     val exportProgress: ExportProgress? = null,
@@ -79,28 +93,54 @@ data class MainUiState(
     val statusMessage: String? = null
 )
 
-class MainViewModel(application: Application) : AndroidViewModel(application) {
+class MainViewModel(
+    application: Application,
+    private val savedStateHandle: SavedStateHandle
+) : AndroidViewModel(application) {
 
     private val _ui = MutableStateFlow(
         run {
             val (savedMode, savedAccent) = AppearancePreferences.load(application)
             val currentVersion = AppUpdater.currentVersionName(application)
+            val initialMic = buildMicSnapshot(application)
             MainUiState(
                 themeMode = savedMode,
                 accentId = savedAccent,
+                micState = initialMic,
                 updateState = AppUpdateState(currentVersion = currentVersion)
             )
         }
     )
     val ui = _ui.asStateFlow()
 
+    val selectedTab: StateFlow<Int> = savedStateHandle.getStateFlow(
+        KEY_SELECTED_TAB,
+        DEFAULT_TAB_INDEX
+    )
+
+    fun selectTab(index: Int) {
+        val clamped = clampTabIndex(index)
+        if (savedStateHandle.get<Int>(KEY_SELECTED_TAB) != clamped) {
+            savedStateHandle[KEY_SELECTED_TAB] = clamped
+        }
+    }
+
     val recorderState = RecordingService.state
 
     private val lastSeenDataVersion = AtomicLong(-1L)
+    private val exportBusy = AtomicBoolean(false)
+    private val updateCheckBusy = AtomicBoolean(false)
+    private val updateDownloadBusy = AtomicBoolean(false)
+    private val mcpToggleBusy = AtomicBoolean(false)
+
     @Volatile
     private var pendingExportTarget: ExportTarget = ExportTarget.All
     @Volatile
     private var pendingExportFormat: ExportFormat = ExportFormat.ZIP
+
+    private val schedulePreferences by lazy {
+        getApplication<Application>().getSharedPreferences("schedule_preferences", Context.MODE_PRIVATE)
+    }
 
     init {
         val ctx = getApplication<Application>()
@@ -116,11 +156,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             RecordingService.finishedEvents.collect {
                 refreshAll()
+                refreshAudioInputs()
             }
         }
 
-        runCatching { RustCore.startMcpServer(AppDefaults.MCP_PORT, "") }
+        viewModelScope.launch {
+            RecordingService.recorderEvents.collect { msg ->
+                _ui.update { it.copy(statusMessage = msg) }
+            }
+        }
+
         viewModelScope.launch(Dispatchers.IO) {
+            // Safely clean up any legacy MCP auth/bind preferences from prior builds
+            runCatching {
+                val legacyPrefs = ctx.getSharedPreferences("mcp_preferences", Context.MODE_PRIVATE)
+                if (legacyPrefs.all.isNotEmpty()) {
+                    legacyPrefs.edit().clear().apply()
+                }
+            }
+            // Restore original pre-audit behavior: auto-start MCP server on 0.0.0.0:8765
+            runCatching { RustCore.startMcpServer(AppDefaults.MCP_PORT) }
+
             val activeId = RecordingService.state.value.activeRecording?.id
             val recovered = RecordingFailsafe.recoverOrphanedRecordings(ctx, activeId)
             if (recovered > 0) {
@@ -132,52 +188,91 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         checkForUpdates(manual = false)
     }
 
+    private fun parseCoreJson(raw: String): JSONObject? = runCatching { JSONObject(raw) }.getOrNull()
+
+    private fun buildMicSnapshot(context: Context): MicUiSnapshot {
+        val selection = MicrophonePreferences.load(context)
+        val devices = AndroidAudioInputMonitor.queryInputDevices(context)
+        val hasBtPerm = AndroidAudioInputMonitor.hasBluetoothConnectPermission(context)
+        val activeState = AudioInputMatcher.resolveIdleState(selection, devices, hasBtPerm)
+        return MicUiSnapshot(
+            selection = selection,
+            availableDevices = devices,
+            activeState = activeState,
+            hasBluetoothConnectPermission = hasBtPerm
+        )
+    }
+
+    fun refreshAudioInputs() {
+        val nextMic = buildMicSnapshot(getApplication())
+        _ui.update { prev ->
+            if (prev.micState == nextMic) prev else prev.copy(micState = nextMic)
+        }
+    }
+
+    fun selectAutoMicrophone() {
+        val ctx = getApplication<Application>()
+        MicrophonePreferences.save(ctx, AudioInputSelection.Auto)
+        refreshAudioInputs()
+    }
+
+    fun selectMicrophone(device: AudioInputDevice) {
+        val ctx = getApplication<Application>()
+        MicrophonePreferences.save(ctx, AudioInputSelection.Specific(device.descriptor))
+        refreshAudioInputs()
+    }
+
     fun refreshAll() {
         viewModelScope.launch(Dispatchers.IO) {
             val version = RustCore.getDataVersion()
 
-            val schedObj = JSONObject(RustCore.getScheduleJson())
-            val sched = if (schedObj.optBoolean("ok")) {
+            val schedObj = parseCoreJson(RustCore.getScheduleJson())
+            val schedOk = schedObj?.optBoolean("ok") == true
+            val sched = if (schedOk) {
                 JsonModels.parseSchedule(schedObj.optJSONObject("data"))
-            } else null
+            } else _ui.value.schedule
 
-            val curObj = JSONObject(RustCore.getCurrentClassJson())
-            val cur = if (curObj.optBoolean("ok")) {
+            val curObj = parseCoreJson(RustCore.getCurrentClassJson())
+            val cur = if (curObj?.optBoolean("ok") == true) {
                 JsonModels.parseCurrentClass(curObj.optJSONObject("data"))
-            } else null
+            } else _ui.value.currentClass
 
-            val recObj = JSONObject(RustCore.listRecordings(""))
-            val recs = if (recObj.optBoolean("ok")) {
+            val recObj = parseCoreJson(RustCore.listRecordings(""))
+            val recOk = recObj?.optBoolean("ok") == true
+            val recs = if (recOk) {
                 JsonModels.parseRecordings(recObj.optJSONArray("data"))
-            } else emptyList()
+            } else _ui.value.recordings
 
-            val mcpObj = JSONObject(RustCore.getMcpStatus())
-            val mcp = if (mcpObj.optBoolean("ok")) {
+            val mcpObj = parseCoreJson(RustCore.getMcpStatus())
+            val mcp = if (mcpObj?.optBoolean("ok") == true) {
                 JsonModels.parseMcpStatus(mcpObj.optJSONObject("data"))
-            } else McpStatus(false, AppDefaults.MCP_PORT, emptyList())
+            } else _ui.value.mcpStatus
 
-            val tmplObj = JSONObject(RustCore.getFilenameTemplate())
-            val savedTmpl = if (tmplObj.optBoolean("ok")) {
+            val tmplObj = parseCoreJson(RustCore.getFilenameTemplate())
+            val savedTmpl = if (tmplObj?.optBoolean("ok") == true) {
                 tmplObj.optJSONObject("data")?.optString("template", "").orEmpty()
             } else ""
 
-            val fmtObj = JSONObject(RustCore.getDateFormat())
-            val savedFmt = if (fmtObj.optBoolean("ok")) {
+            val fmtObj = parseCoreJson(RustCore.getDateFormat())
+            val savedFmt = if (fmtObj?.optBoolean("ok") == true) {
                 fmtObj.optJSONObject("data")?.optString("dateFormat", "").orEmpty()
             } else ""
 
             val ip = detectLanIp()
-            lastSeenDataVersion.set(version)
+            if (schedOk && recOk) {
+                lastSeenDataVersion.updateAndGet { maxOf(it, version) }
+            }
 
             _ui.update { prev ->
                 prev.copy(
                     schedule = sched,
                     currentClass = cur,
                     recordings = recs,
+                    recordingsLoaded = prev.recordingsLoaded || recOk,
                     mcpStatus = mcp,
                     lanIp = ip,
-                    filenameTemplate = savedTmpl.ifBlank { AppDefaults.FILENAME_TEMPLATE },
-                    dateFormat = savedFmt.ifBlank { AppDefaults.DATE_FORMAT },
+                    filenameTemplate = savedTmpl.ifBlank { prev.filenameTemplate.ifBlank { AppDefaults.FILENAME_TEMPLATE } },
+                    dateFormat = savedFmt.ifBlank { prev.dateFormat.ifBlank { AppDefaults.DATE_FORMAT } },
                     scheduleSourceInput = sched?.sourceUrl ?: prev.scheduleSourceInput
                 )
             }
@@ -191,34 +286,42 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      */
     suspend fun refreshForegroundTick() = withContext(Dispatchers.IO) {
         val currentVersion = RustCore.getDataVersion()
-        val versionChanged = currentVersion != lastSeenDataVersion.getAndSet(currentVersion)
+        val versionChanged = currentVersion != lastSeenDataVersion.get()
 
-        val curObj = JSONObject(RustCore.getCurrentClassJson())
-        val cur = if (curObj.optBoolean("ok")) {
+        val curObj = parseCoreJson(RustCore.getCurrentClassJson())
+        val cur = if (curObj?.optBoolean("ok") == true) {
             JsonModels.parseCurrentClass(curObj.optJSONObject("data"))
         } else _ui.value.currentClass
 
-        val mcpObj = JSONObject(RustCore.getMcpStatus())
-        val mcp = if (mcpObj.optBoolean("ok")) {
+        val mcpObj = parseCoreJson(RustCore.getMcpStatus())
+        val mcp = if (mcpObj?.optBoolean("ok") == true) {
             JsonModels.parseMcpStatus(mcpObj.optJSONObject("data"))
         } else _ui.value.mcpStatus
 
+        var recOk = true
         val recs = if (versionChanged) {
-            val recObj = JSONObject(RustCore.listRecordings(""))
-            if (recObj.optBoolean("ok")) {
-                JsonModels.parseRecordings(recObj.optJSONArray("data"))
+            val recObj = parseCoreJson(RustCore.listRecordings(""))
+            recOk = recObj?.optBoolean("ok") == true
+            if (recOk) {
+                JsonModels.parseRecordings(recObj?.optJSONArray("data"))
             } else _ui.value.recordings
         } else {
             _ui.value.recordings
         }
 
+        var schedOk = true
         val sched = if (versionChanged) {
-            val schedObj = JSONObject(RustCore.getScheduleJson())
-            if (schedObj.optBoolean("ok")) {
-                JsonModels.parseSchedule(schedObj.optJSONObject("data"))
+            val schedObj = parseCoreJson(RustCore.getScheduleJson())
+            schedOk = schedObj?.optBoolean("ok") == true
+            if (schedOk) {
+                JsonModels.parseSchedule(schedObj?.optJSONObject("data"))
             } else _ui.value.schedule
         } else {
             _ui.value.schedule
+        }
+
+        if (!versionChanged || (recOk && schedOk)) {
+            lastSeenDataVersion.updateAndGet { maxOf(it, currentVersion) }
         }
 
         _ui.update { prev ->
@@ -229,7 +332,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 } else prev.scheduleSourceInput,
                 currentClass = cur,
                 mcpStatus = mcp,
-                recordings = recs
+                recordings = recs,
+                recordingsLoaded = prev.recordingsLoaded || (versionChanged && recOk)
             )
             if (next == prev) prev else next
         }
@@ -243,11 +347,50 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun syncSchedule(sourceUrl: String) {
-        updateSchedule("Schedule synced", sourceUrl) { RustCore.syncSchedule(sourceUrl) }
+        val trimmed = sourceUrl.trim()
+        if (!isValidScheduleSource(trimmed)) {
+            showMessage("Enter a valid public https:// schedule URL or 4–32 character share code")
+            return
+        }
+        updateSchedule("Schedule synced", trimmed) { RustCore.syncSchedule(trimmed) }
     }
 
-    private val schedulePreferences by lazy {
-        getApplication<Application>().getSharedPreferences("schedule_preferences", Context.MODE_PRIVATE)
+    private fun isValidScheduleSource(input: String): Boolean {
+        if (input.isEmpty()) return false
+        if (SHARE_CODE_REGEX.matches(input)) return true
+        val uri = runCatching { URI(input) }.getOrNull() ?: return false
+        if (!uri.scheme.equals("https", ignoreCase = true)) return false
+        val rawHost = uri.host?.trim()?.lowercase(Locale.ROOT)?.removePrefix("[")?.removeSuffix("]")
+            ?: return false
+        if (rawHost.isBlank()) return false
+        return !isBlockedHost(rawHost)
+    }
+
+    private fun isBlockedHost(host: String): Boolean {
+        if (host == "localhost" || host.endsWith(".localhost") || host == "0.0.0.0" ||
+            host == "::1" || host == "0:0:0:0:0:0:0:1" || host == "::"
+        ) {
+            return true
+        }
+        if (host.contains(':')) {
+            val firstGroup = host.substringBefore(':').lowercase(Locale.ROOT)
+            if (firstGroup.startsWith("fe8") || firstGroup.startsWith("fe9") ||
+                firstGroup.startsWith("fea") || firstGroup.startsWith("feb") ||
+                firstGroup.startsWith("fc") || firstGroup.startsWith("fd")
+            ) {
+                return true
+            }
+        }
+        val parts = host.split('.')
+        if (parts.size == 4 && parts.all { p -> p.toIntOrNull()?.let { it in 0..255 } == true }) {
+            val a = parts[0].toInt()
+            val b = parts[1].toInt()
+            if (a == 0 || a == 10 || a == 127) return true
+            if (a == 169 && b == 254) return true
+            if (a == 172 && b in 16..31) return true
+            if (a == 192 && b == 168) return true
+        }
+        return false
     }
 
     fun usesPortalSignIn(sourceUrl: String): Boolean =
@@ -291,10 +434,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(isSyncing = true, statusMessage = null, scheduleSourceInput = sourceUrl ?: it.scheduleSourceInput)
         }
         viewModelScope.launch(Dispatchers.IO) {
-            val result = runCatching { JSONObject(update()) }
+            val result = runCatching { parseCoreJson(update()) }
             val response = result.getOrNull()
             if (response?.optBoolean("ok") == true) {
-                if (signedIn) schedulePreferences.edit().putString("signed_in_source", sourceUrl).apply()
+                if (signedIn) {
+                    schedulePreferences.edit().putString("signed_in_source", sourceUrl).apply()
+                } else {
+                    schedulePreferences.edit().remove("signed_in_source").apply()
+                }
                 refreshAll()
                 _ui.update { it.copy(isSyncing = false, statusMessage = successMessage) }
             } else {
@@ -312,6 +459,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startRecording() {
+        val app = getApplication<Application>()
+        if (!AndroidAudioInputMonitor.hasRecordAudioPermission(app)) {
+            showMessage("Microphone permission required before recording")
+            return
+        }
         val course = _ui.value.selectedCourseOverride
         val json = if (course != null) {
             JSONObject().apply {
@@ -320,10 +472,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 put("room", course.room)
             }.toString()
         } else "{}"
-        RecordingService.start(getApplication(), json)
+        RecordingService.start(app, json)
     }
 
     fun startRecordingForCourse(course: CourseSlot, slot: String = "") {
+        if (recorderState.value.isRecording) {
+            showMessage("Stop the active recording first")
+            return
+        }
+        val app = getApplication<Application>()
+        if (!AndroidAudioInputMonitor.hasRecordAudioPermission(app)) {
+            showMessage("Microphone permission required before recording")
+            return
+        }
         val json = JSONObject().apply {
             put("courseName", course.name)
             put("teacher", course.teacher)
@@ -331,7 +492,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             put("slot", slot)
         }.toString()
         _ui.update { it.copy(selectedCourseOverride = course) }
-        RecordingService.start(getApplication(), json)
+        RecordingService.start(app, json)
     }
 
     fun stopRecording() {
@@ -340,7 +501,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun discardRecording() {
         RecordingService.discard(getApplication())
-        _ui.update { it.copy(statusMessage = "Recording discarded") }
     }
 
     fun togglePause() {
@@ -349,7 +509,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateNotes(id: String, notes: String, tags: List<String>) {
         viewModelScope.launch(Dispatchers.IO) {
-            RustCore.updateRecordingNotes(id, notes, JSONArray(tags).toString())
+            val res = parseCoreJson(RustCore.updateRecordingNotes(id, notes, JSONArray(tags).toString()))
+            if (res?.optBoolean("ok") != true) {
+                val msg = res?.optString("error")?.ifBlank { null } ?: "Failed to update notes"
+                _ui.update { it.copy(statusMessage = msg) }
+            }
             refreshAll()
         }
     }
@@ -360,72 +524,96 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun exportSingleRecording(recording: RecordingRecord, destUri: Uri, onComplete: () -> Unit = {}) {
-        if (_ui.value.exportProgress != null) return
+        if (!exportBusy.compareAndSet(false, true)) return
         viewModelScope.launch(Dispatchers.IO) {
-            _ui.update {
-                it.copy(
-                    exportProgress = ExportProgress(
-                        completedFiles = 0,
-                        totalFiles = 1,
-                        currentCourse = recording.courseName.ifBlank { "Uncategorized" }
+            var completed = false
+            try {
+                _ui.update {
+                    it.copy(
+                        exportProgress = ExportProgress(
+                            completedFiles = 0,
+                            totalFiles = 1,
+                            currentCourse = recording.courseName.ifBlank { "Uncategorized" }
+                        )
                     )
-                )
-            }
-            val result = RecordingExporter.exportSingleAudioToUri(
-                context = getApplication(),
-                destUri = destUri,
-                recording = recording,
-                onProgress = { progress ->
-                    _ui.update { it.copy(exportProgress = progress) }
                 }
-            )
-            val msg = formatExportResultMessage(result)
-            _ui.update { it.copy(exportProgress = null, statusMessage = msg) }
-            withContext(Dispatchers.Main.immediate) { onComplete() }
+                val result = RecordingExporter.exportSingleAudioToUri(
+                    context = getApplication(),
+                    destUri = destUri,
+                    recording = recording,
+                    onProgress = { progress ->
+                        _ui.update { it.copy(exportProgress = progress) }
+                    }
+                )
+                val msg = formatExportResultMessage(result)
+                _ui.update { it.copy(exportProgress = null, statusMessage = msg) }
+                completed = true
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                _ui.update { it.copy(statusMessage = e.message ?: "Export failed") }
+            } finally {
+                _ui.update { it.copy(exportProgress = null) }
+                exportBusy.set(false)
+            }
+            if (completed) {
+                withContext(Dispatchers.Main.immediate) { onComplete() }
+            }
         }
     }
 
     fun exportRecordings(destUri: Uri, onComplete: () -> Unit = {}) {
-        if (_ui.value.exportProgress != null) return
+        if (!exportBusy.compareAndSet(false, true)) return
         val target = pendingExportTarget
         val format = pendingExportFormat
         viewModelScope.launch(Dispatchers.IO) {
-            val allRecordings = _ui.value.recordings.ifEmpty {
-                val recObj = JSONObject(RustCore.listRecordings(""))
-                if (recObj.optBoolean("ok")) {
-                    JsonModels.parseRecordings(recObj.optJSONArray("data"))
-                } else emptyList()
-            }
-            val recordings = when (target) {
-                ExportTarget.All -> allRecordings
-                is ExportTarget.Course -> allRecordings.filter {
-                    it.courseName.ifBlank { "Uncategorized" } == target.courseName
+            var completed = false
+            try {
+                val allRecordings = _ui.value.recordings.ifEmpty {
+                    val recObj = parseCoreJson(RustCore.listRecordings(""))
+                    if (recObj?.optBoolean("ok") == true) {
+                        JsonModels.parseRecordings(recObj.optJSONArray("data"))
+                    } else emptyList()
                 }
-                is ExportTarget.Selected -> allRecordings.filter { target.ids.contains(it.id) }
-            }
-            _ui.update { it.copy(exportProgress = ExportProgress(0, recordings.size)) }
-            val result = if (format == ExportFormat.SINGLE_AUDIO && recordings.size == 1) {
-                RecordingExporter.exportSingleAudioToUri(
-                    context = getApplication(),
-                    destUri = destUri,
-                    recording = recordings.first(),
-                    onProgress = { progress ->
-                        _ui.update { it.copy(exportProgress = progress) }
+                val recordings = when (target) {
+                    ExportTarget.All -> allRecordings
+                    is ExportTarget.Course -> allRecordings.filter {
+                        it.courseName.ifBlank { "Uncategorized" } == target.courseName
                     }
-                )
-            } else {
-                RecordingExporter.exportToUri(
-                    context = getApplication(),
-                    destUri = destUri,
-                    recordings = recordings,
-                    onProgress = { progress ->
-                        _ui.update { it.copy(exportProgress = progress) }
-                    }
-                )
+                    is ExportTarget.Selected -> allRecordings.filter { target.ids.contains(it.id) }
+                }
+                _ui.update { it.copy(exportProgress = ExportProgress(0, recordings.size)) }
+                val result = if (format == ExportFormat.SINGLE_AUDIO && recordings.size == 1) {
+                    RecordingExporter.exportSingleAudioToUri(
+                        context = getApplication(),
+                        destUri = destUri,
+                        recording = recordings.first(),
+                        onProgress = { progress ->
+                            _ui.update { it.copy(exportProgress = progress) }
+                        }
+                    )
+                } else {
+                    RecordingExporter.exportToUri(
+                        context = getApplication(),
+                        destUri = destUri,
+                        recordings = recordings,
+                        onProgress = { progress ->
+                            _ui.update { it.copy(exportProgress = progress) }
+                        }
+                    )
+                }
+                val msg = formatExportResultMessage(result)
+                _ui.update { it.copy(exportProgress = null, statusMessage = msg) }
+                completed = true
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                _ui.update { it.copy(statusMessage = e.message ?: "Export failed") }
+            } finally {
+                _ui.update { it.copy(exportProgress = null) }
+                exportBusy.set(false)
             }
-            val msg = formatExportResultMessage(result)
-            _ui.update { it.copy(exportProgress = null, statusMessage = msg) }
-            withContext(Dispatchers.Main.immediate) { onComplete() }
+            if (completed) {
+                withContext(Dispatchers.Main.immediate) { onComplete() }
+            }
         }
     }
 
@@ -448,8 +636,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun deleteRecording(id: String) {
         viewModelScope.launch(Dispatchers.IO) {
-            RustCore.deleteRecording(id)
+            val res = parseCoreJson(RustCore.deleteRecording(id))
+            if (res?.optBoolean("ok") != true) {
+                val msg = res?.optString("error")?.ifBlank { null } ?: "Failed to delete recording"
+                _ui.update { it.copy(statusMessage = msg) }
+            }
             refreshAll()
+        }
+    }
+
+    fun deleteRecordings(ids: Collection<String>) {
+        val uniqueIds = ids.distinct()
+        if (uniqueIds.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            var failedCount = 0
+            var lastError: String? = null
+            for (id in uniqueIds) {
+                val res = parseCoreJson(RustCore.deleteRecording(id))
+                if (res?.optBoolean("ok") != true) {
+                    failedCount++
+                    lastError = res?.optString("error")?.ifBlank { null }
+                }
+            }
+            refreshAll()
+            if (failedCount > 0) {
+                val msg = if (failedCount == uniqueIds.size && lastError != null) {
+                    lastError
+                } else {
+                    "Failed to delete $failedCount of ${uniqueIds.size} recordings"
+                }
+                _ui.update { it.copy(statusMessage = msg) }
+            }
         }
     }
 
@@ -476,9 +693,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     put("slot", primary.slot)
                 }.toString()
 
-                val prepObj = JSONObject(RustCore.prepareRecording(overrideJson))
-                if (!prepObj.optBoolean("ok", false)) {
-                    throw IOException(prepObj.optString("error", "Failed to prepare combined recording"))
+                val prepObj = parseCoreJson(RustCore.prepareRecording(overrideJson))
+                if (prepObj?.optBoolean("ok", false) != true) {
+                    throw IOException(
+                        prepObj?.optString("error")?.ifBlank { null } ?: "Failed to prepare combined recording"
+                    )
                 }
                 val destRec = JsonModels.parseRecording(prepObj.getJSONObject("data"))
                 preparedId = destRec.id
@@ -496,23 +715,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     RustCore.updateRecordingNotes(destRec.id, mergedNotes, JSONArray(mergedTags).toString())
                 }
 
+                var failedDeletes = 0
                 if (deleteOriginals) {
                     orderedRecords.forEach { rec ->
                         if (rec.id != destRec.id) {
-                            RustCore.deleteRecording(rec.id)
+                            val delRes = parseCoreJson(RustCore.deleteRecording(rec.id))
+                            if (delRes?.optBoolean("ok") != true) {
+                                failedDeletes++
+                            }
                         }
                     }
                 }
 
                 refreshAll()
+                val msg = if (failedDeletes > 0) {
+                    "Combined ${orderedRecords.size} recordings (failed to delete $failedDeletes originals)"
+                } else {
+                    "Combined ${orderedRecords.size} recordings"
+                }
                 _ui.update {
                     it.copy(
                         isCombining = false,
-                        statusMessage = "Combined ${orderedRecords.size} recordings"
+                        statusMessage = msg
                     )
                 }
                 withContext(Dispatchers.Main) { onSuccess() }
-            } catch (e: Throwable) {
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
                 preparedId?.let { runCatching { RustCore.deleteRecording(it) } }
                 _ui.update {
                     it.copy(
@@ -524,32 +753,53 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun toggleMcpServer(port: Int = AppDefaults.MCP_PORT, authToken: String = "") {
+    fun toggleMcpServer(port: Int = AppDefaults.MCP_PORT) {
+        if (!mcpToggleBusy.compareAndSet(false, true)) return
         viewModelScope.launch(Dispatchers.IO) {
-            if (_ui.value.mcpStatus.running) {
-                RustCore.stopMcpServer()
-            } else {
-                val res = JSONObject(RustCore.startMcpServer(port, authToken))
-                if (!res.optBoolean("ok")) {
-                    _ui.update { it.copy(statusMessage = res.optString("error", "MCP failed")) }
+            try {
+                if (_ui.value.mcpStatus.running) {
+                    val res = parseCoreJson(RustCore.stopMcpServer())
+                    if (res?.optBoolean("ok") == false) {
+                        _ui.update {
+                            it.copy(statusMessage = res.optString("error").ifBlank { "Failed to stop MCP" })
+                        }
+                    }
+                } else {
+                    val res = parseCoreJson(RustCore.startMcpServer(port))
+                    if (res?.optBoolean("ok") != true) {
+                        _ui.update {
+                            it.copy(statusMessage = res?.optString("error")?.ifBlank { null } ?: "MCP failed")
+                        }
+                    }
                 }
+                val ip = detectLanIp()
+                _ui.update { it.copy(lanIp = ip) }
+                refreshForegroundTick()
+            } finally {
+                mcpToggleBusy.set(false)
             }
-            val ip = detectLanIp()
-            _ui.update { it.copy(lanIp = ip) }
-            refreshForegroundTick()
         }
     }
 
     fun saveFilenameTemplate(template: String, dateFormat: String) {
+        val cappedTemplate = template.trim().take(MAX_FILENAME_TEMPLATE_LENGTH)
+        val cleanDateFormat = dateFormat.trim()
         viewModelScope.launch(Dispatchers.IO) {
-            RustCore.setFilenameTemplate(template)
-            RustCore.setDateFormat(dateFormat)
-            _ui.update {
-                it.copy(
-                    filenameTemplate = template.ifBlank { AppDefaults.FILENAME_TEMPLATE },
-                    dateFormat = dateFormat.ifBlank { AppDefaults.DATE_FORMAT },
-                    statusMessage = "Filename format saved"
-                )
+            val tmplRes = parseCoreJson(RustCore.setFilenameTemplate(cappedTemplate))
+            val fmtRes = parseCoreJson(RustCore.setDateFormat(cleanDateFormat))
+            if (tmplRes?.optBoolean("ok") == true && fmtRes?.optBoolean("ok") == true) {
+                _ui.update {
+                    it.copy(
+                        filenameTemplate = cappedTemplate.ifBlank { AppDefaults.FILENAME_TEMPLATE },
+                        dateFormat = cleanDateFormat.ifBlank { AppDefaults.DATE_FORMAT },
+                        statusMessage = "Filename format saved"
+                    )
+                }
+            } else {
+                val err = tmplRes?.takeIf { !it.optBoolean("ok") }?.optString("error")?.ifBlank { null }
+                    ?: fmtRes?.takeIf { !it.optBoolean("ok") }?.optString("error")?.ifBlank { null }
+                    ?: "Failed to save filename format"
+                _ui.update { it.copy(statusMessage = err) }
             }
         }
     }
@@ -566,95 +816,121 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun checkForUpdates(manual: Boolean = true) {
-        if (_ui.value.updateState.isChecking || _ui.value.updateState.downloadProgress != null) return
+        if (updateDownloadBusy.get() || !updateCheckBusy.compareAndSet(false, true)) return
         viewModelScope.launch(Dispatchers.IO) {
-            val currentVersion = _ui.value.updateState.currentVersion
-            _ui.update { it.copy(updateState = it.updateState.copy(isChecking = true)) }
-            when (val res = AppUpdater.checkForUpdate(currentVersion)) {
-                is UpdateCheckResult.UpdateAvailable -> {
-                    _ui.update {
-                        it.copy(
-                            updateState = it.updateState.copy(
-                                isChecking = false,
-                                availableUpdate = res.update,
-                                upToDateChecked = false
-                            ),
-                            statusMessage = if (manual) "Update available: ${res.update.versionTag}" else it.statusMessage
-                        )
+            try {
+                val currentVersion = _ui.value.updateState.currentVersion
+                _ui.update { it.copy(updateState = it.updateState.copy(isChecking = true)) }
+                when (val res = AppUpdater.checkForUpdate(currentVersion)) {
+                    is UpdateCheckResult.UpdateAvailable -> {
+                        _ui.update {
+                            val versionChanged = res.update.versionTag != it.updateState.availableUpdate?.versionTag
+                            it.copy(
+                                updateState = it.updateState.copy(
+                                    isChecking = false,
+                                    availableUpdate = res.update,
+                                    downloadedApkPath = if (versionChanged) null else it.updateState.downloadedApkPath,
+                                    upToDateChecked = false
+                                ),
+                                statusMessage = if (manual) "Update available: ${res.update.versionTag}" else it.statusMessage
+                            )
+                        }
+                    }
+                    is UpdateCheckResult.UpToDate -> {
+                        _ui.update {
+                            it.copy(
+                                updateState = it.updateState.copy(
+                                    isChecking = false,
+                                    availableUpdate = null,
+                                    downloadedApkPath = null,
+                                    upToDateChecked = true
+                                ),
+                                statusMessage = if (manual) "You're on the latest version (v${currentVersion.removePrefix("v")})" else it.statusMessage
+                            )
+                        }
+                    }
+                    is UpdateCheckResult.Error -> {
+                        _ui.update {
+                            it.copy(
+                                updateState = it.updateState.copy(isChecking = false),
+                                statusMessage = if (manual) "Update check failed: ${res.message}" else it.statusMessage
+                            )
+                        }
                     }
                 }
-                is UpdateCheckResult.UpToDate -> {
-                    _ui.update {
-                        it.copy(
-                            updateState = it.updateState.copy(
-                                isChecking = false,
-                                availableUpdate = null,
-                                downloadedApkPath = null,
-                                upToDateChecked = true
-                            ),
-                            statusMessage = if (manual) "You're on the latest version (v${currentVersion.removePrefix("v")})" else it.statusMessage
-                        )
-                    }
+            } finally {
+                _ui.update {
+                    if (it.updateState.isChecking) {
+                        it.copy(updateState = it.updateState.copy(isChecking = false))
+                    } else it
                 }
-                is UpdateCheckResult.Error -> {
-                    _ui.update {
-                        it.copy(
-                            updateState = it.updateState.copy(isChecking = false),
-                            statusMessage = if (manual) "Update check failed: ${res.message}" else it.statusMessage
-                        )
-                    }
-                }
+                updateCheckBusy.set(false)
             }
         }
     }
 
     fun downloadAndInstallUpdate(onNeedInstallPermission: (Intent) -> Unit) {
+        if (!updateDownloadBusy.compareAndSet(false, true)) return
         val state = _ui.value.updateState
-        if (state.downloadProgress != null) return
-        val update = state.availableUpdate ?: return
-        val ctx = getApplication<Application>()
-
-        val cachedPath = state.downloadedApkPath
-        if (!cachedPath.isNullOrBlank()) {
-            val cachedFile = File(cachedPath)
-            if (cachedFile.exists() && cachedFile.length() > 0L) {
-                launchApkInstaller(ctx, cachedFile, onNeedInstallPermission)
-                return
-            }
+        val update = state.availableUpdate
+        if (update == null) {
+            updateDownloadBusy.set(false)
+            return
         }
+        val ctx = getApplication<Application>()
+        val cachedPath = state.downloadedApkPath
 
         viewModelScope.launch(Dispatchers.IO) {
-            _ui.update { it.copy(updateState = it.updateState.copy(downloadProgress = 0)) }
-            val result = AppUpdater.downloadApk(
-                context = ctx,
-                update = update,
-                onProgress = { pct ->
-                    _ui.update { it.copy(updateState = it.updateState.copy(downloadProgress = pct)) }
+            try {
+                if (!cachedPath.isNullOrBlank()) {
+                    val cachedFile = File(cachedPath)
+                    if (cachedFile.exists() && cachedFile.length() > 0L) {
+                        withContext(Dispatchers.Main.immediate) {
+                            launchApkInstaller(ctx, cachedFile, onNeedInstallPermission)
+                        }
+                        return@launch
+                    }
                 }
-            )
-            result.fold(
-                onSuccess = { apkFile ->
-                    _ui.update {
-                        it.copy(
-                            updateState = it.updateState.copy(
-                                downloadProgress = null,
-                                downloadedApkPath = apkFile.absolutePath
+
+                _ui.update { it.copy(updateState = it.updateState.copy(downloadProgress = 0)) }
+                val result = AppUpdater.downloadApk(
+                    context = ctx,
+                    update = update,
+                    onProgress = { pct ->
+                        _ui.update { it.copy(updateState = it.updateState.copy(downloadProgress = pct)) }
+                    }
+                )
+                result.fold(
+                    onSuccess = { apkFile ->
+                        _ui.update {
+                            it.copy(
+                                updateState = it.updateState.copy(
+                                    downloadProgress = null,
+                                    downloadedApkPath = apkFile.absolutePath
+                                )
                             )
-                        )
+                        }
+                        withContext(Dispatchers.Main.immediate) {
+                            launchApkInstaller(ctx, apkFile, onNeedInstallPermission)
+                        }
+                    },
+                    onFailure = { err ->
+                        _ui.update {
+                            it.copy(
+                                updateState = it.updateState.copy(downloadProgress = null),
+                                statusMessage = "Download failed: ${err.message ?: "network error"}"
+                            )
+                        }
                     }
-                    withContext(Dispatchers.Main.immediate) {
-                        launchApkInstaller(ctx, apkFile, onNeedInstallPermission)
-                    }
-                },
-                onFailure = { err ->
-                    _ui.update {
-                        it.copy(
-                            updateState = it.updateState.copy(downloadProgress = null),
-                            statusMessage = "Download failed: ${err.message ?: "network error"}"
-                        )
-                    }
+                )
+            } finally {
+                _ui.update {
+                    if (it.updateState.downloadProgress != null) {
+                        it.copy(updateState = it.updateState.copy(downloadProgress = null))
+                    } else it
                 }
-            )
+                updateDownloadBusy.set(false)
+            }
         }
     }
 
@@ -683,10 +959,44 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun detectLanIp(): String = try {
         NetworkInterface.getNetworkInterfaces()?.toList()
-            ?.flatMap { it.inetAddresses.toList() }
-            ?.firstOrNull { !it.isLoopbackAddress && it is Inet4Address }
-            ?.hostAddress ?: "127.0.0.1"
+            .orEmpty()
+            .filter { iface ->
+                runCatching { iface.isUp && !iface.isLoopback && !iface.isVirtual }.getOrDefault(false)
+            }
+            .flatMap { iface ->
+                val isWlan = iface.name.startsWith("wlan", ignoreCase = true)
+                iface.inetAddresses.toList()
+                    .filterIsInstance<Inet4Address>()
+                    .filter { !it.isLoopbackAddress && !it.isLinkLocalAddress }
+                    .map { addr -> Triple(isWlan, addr.isSiteLocalAddress, addr.hostAddress) }
+            }
+            .sortedWith(
+                compareByDescending<Triple<Boolean, Boolean, String?>> { it.first }
+                    .thenByDescending { it.second }
+            )
+            .firstNotNullOfOrNull { it.third }
+            ?: "127.0.0.1"
     } catch (_: Exception) {
         "127.0.0.1"
+    }
+
+    companion object {
+        const val DEFAULT_TAB_INDEX = 0
+        const val ROOT_TAB_COUNT = 3
+        const val KEY_SELECTED_TAB = "selected_tab"
+        private const val MAX_FILENAME_TEMPLATE_LENGTH = 120
+        private val SHARE_CODE_REGEX = Regex("^[A-Za-z0-9_-]{4,32}$")
+
+        fun clampTabIndex(index: Int, tabCount: Int = ROOT_TAB_COUNT): Int =
+            if (tabCount <= 0) DEFAULT_TAB_INDEX else index.coerceIn(0, tabCount - 1)
+
+        fun shouldInterceptRootBack(currentTab: Int, overlayOpen: Boolean): Boolean =
+            !overlayOpen && clampTabIndex(currentTab) != DEFAULT_TAB_INDEX
+
+        fun shouldClearActivePlayback(
+            activePlaybackId: String?,
+            resolvedRecordingPresent: Boolean,
+            recordingsLoaded: Boolean
+        ): Boolean = activePlaybackId != null && !resolvedRecordingPresent && recordingsLoaded
     }
 }

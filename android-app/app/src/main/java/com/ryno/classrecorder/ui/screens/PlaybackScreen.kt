@@ -1,5 +1,8 @@
 package com.ryno.classrecorder.ui.screens
 
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.media.MediaPlayer
 import android.media.PlaybackParams
 import android.net.Uri
@@ -7,6 +10,7 @@ import android.os.SystemClock
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,7 +25,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -31,18 +37,26 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.toMutableStateList
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.ryno.classrecorder.core.RecordingRecord
 import com.ryno.classrecorder.ui.components.AppPage
 import com.ryno.classrecorder.ui.components.AppSheet
@@ -90,22 +104,31 @@ fun PlaybackScreen(
     onShowMessage: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scheme = MaterialTheme.colorScheme
     val dsh = ClassRecorderTheme.dshColors
     val mono = ClassRecorderTheme.mono
 
     var isPlaying by remember(recording.id) { mutableStateOf(false) }
+    var isScrubbing by remember(recording.id) { mutableStateOf(false) }
     var currentPosMs by remember(recording.id) { mutableLongStateOf(0L) }
     var durationMs by remember(recording.id) { mutableLongStateOf(recording.durationMs.coerceAtLeast(1L)) }
     var speed by remember(recording.id) { mutableFloatStateOf(1.0f) }
-    var showNotesSheet by remember { mutableStateOf(false) }
-    var showDeleteDialog by remember { mutableStateOf(false) }
+    var showNotesSheet by rememberSaveable(recording.id) { mutableStateOf(false) }
+    var showDeleteDialog by rememberSaveable(recording.id) { mutableStateOf(false) }
     var decodedPeaks by remember(recording.id) { mutableStateOf<List<Float>>(emptyList()) }
     var fileExists by remember(recording.filePath) { mutableStateOf(true) }
     var fileSizeLabel by remember(recording.filePath) { mutableStateOf("…") }
     var lastScrubSeekUptimeMs by remember { mutableLongStateOf(0L) }
 
     val fileName = remember(recording.filePath) { File(recording.filePath).name }
+    val audioManager = remember(context) { context.getSystemService(AudioManager::class.java) }
+    val audioAttributes = remember {
+        AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+            .build()
+    }
 
     val exportAudioLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("audio/mp4")
@@ -130,35 +153,115 @@ fun PlaybackScreen(
     var mediaPlayerRef by remember(recording.id) { mutableStateOf<MediaPlayer?>(null) }
     var isPrepared by remember(recording.id) { mutableStateOf(false) }
 
+    val audioFocusRequest = remember(audioAttributes, recording.id) {
+        AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(audioAttributes)
+            .setOnAudioFocusChangeListener { change ->
+                if (change == AudioManager.AUDIOFOCUS_LOSS ||
+                    change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT ||
+                    change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK
+                ) {
+                    runCatching {
+                        mediaPlayerRef?.let { mp ->
+                            if (mp.isPlaying) mp.pause()
+                        }
+                    }
+                    isPlaying = false
+                }
+            }
+            .build()
+    }
+
+    fun abandonAudioFocus() {
+        runCatching { audioManager?.abandonAudioFocusRequest(audioFocusRequest) }
+    }
+
+    fun pausePlayback() {
+        val mp = mediaPlayerRef
+        runCatching {
+            if (mp != null && mp.isPlaying) {
+                mp.pause()
+            }
+        }
+        isPlaying = false
+        abandonAudioFocus()
+    }
+
+    fun releaseMediaPlayer() {
+        val mp = mediaPlayerRef
+        isPrepared = false
+        isPlaying = false
+        mediaPlayerRef = null
+        abandonAudioFocus()
+        if (mp != null) {
+            runCatching {
+                mp.setOnPreparedListener(null)
+                mp.setOnCompletionListener(null)
+                mp.setOnErrorListener(null)
+                if (mp.isPlaying) mp.stop()
+            }
+            runCatching { mp.release() }
+        }
+    }
+
+    DisposableEffect(lifecycleOwner, recording.id) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                pausePlayback()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
     DisposableEffect(recording.id, recording.filePath) {
         val mp = MediaPlayer()
         mediaPlayerRef = mp
         isPrepared = false
         runCatching {
+            mp.setAudioAttributes(audioAttributes)
             mp.setDataSource(recording.filePath)
             mp.setOnPreparedListener { prepared ->
-                durationMs = prepared.duration.toLong().coerceAtLeast(1L)
-                isPrepared = true
+                if (mediaPlayerRef === prepared) {
+                    durationMs = prepared.duration.toLong().coerceAtLeast(1L)
+                    isPrepared = true
+                }
             }
-            mp.setOnCompletionListener {
-                isPlaying = false
-                currentPosMs = durationMs
+            mp.setOnCompletionListener { completed ->
+                if (mediaPlayerRef === completed) {
+                    isPlaying = false
+                    currentPosMs = durationMs
+                    abandonAudioFocus()
+                }
+            }
+            mp.setOnErrorListener { failed, _, _ ->
+                if (mediaPlayerRef === failed) {
+                    isPrepared = false
+                    isPlaying = false
+                    abandonAudioFocus()
+                    onShowMessage("Unable to play recording")
+                }
+                true
             }
             mp.prepareAsync()
+        }.onFailure {
+            if (mediaPlayerRef === mp) {
+                isPrepared = false
+                isPlaying = false
+                onShowMessage("Unable to play recording")
+            }
         }
         onDispose {
-            isPrepared = false
-            isPlaying = false
-            mediaPlayerRef = null
-            runCatching { if (mp.isPlaying) mp.stop() }
-            runCatching { mp.release() }
+            releaseMediaPlayer()
         }
     }
 
     LaunchedEffect(recording.id, isPlaying) {
         while (isPlaying) {
             val mp = mediaPlayerRef
-            if (mp != null && isPrepared) {
+            if (mp != null && isPrepared && !isScrubbing) {
                 runCatching {
                     currentPosMs = mp.currentPosition.toLong().coerceIn(0L, durationMs)
                 }
@@ -172,17 +275,30 @@ fun PlaybackScreen(
         if (!isPrepared) return
         runCatching {
             if (mp.isPlaying) {
-                mp.pause()
-                isPlaying = false
+                pausePlayback()
             } else {
+                val focusResult = audioManager?.requestAudioFocus(audioFocusRequest)
+                    ?: AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+                if (focusResult != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                    onShowMessage("Audio focus unavailable")
+                    return
+                }
                 if (currentPosMs >= durationMs - 150L) {
                     mp.seekTo(0)
                     currentPosMs = 0L
                 }
-                mp.playbackParams = PlaybackParams().setSpeed(speed)
+                if (speed != 1.0f) {
+                    runCatching {
+                        mp.playbackParams = PlaybackParams().setSpeed(speed)
+                    }
+                }
                 mp.start()
                 isPlaying = true
             }
+        }.onFailure {
+            isPlaying = false
+            abandonAudioFocus()
+            onShowMessage("Unable to play recording")
         }
     }
 
@@ -272,10 +388,12 @@ fun PlaybackScreen(
                             peaks = decodedPeaks,
                             progress = progress,
                             onScrub = { frac ->
+                                isScrubbing = true
                                 seekTo((frac * durationMs.toFloat()).toLong(), force = false)
                             },
                             onScrubFinished = {
                                 seekTo(currentPosMs, force = true)
+                                isScrubbing = false
                             },
                             playedColor = scheme.primary,
                             unplayedColor = dsh.textTertiary,
@@ -330,48 +448,36 @@ fun PlaybackScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    GlassSurface(
-                        modifier = Modifier.size(52.dp),
-                        tier = GlassTier.Card,
-                        circle = true,
+                    GlassIconButton(
+                        icon = DshIcons.Replay5,
+                        contentDescription = "Rewind 5 seconds",
                         enabled = fileExists,
-                        onClick = { seekTo(currentPosMs - 5_000L) }
-                    ) {
-                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = DshIcons.Replay5,
-                                contentDescription = "Rewind 5 seconds",
-                                tint = if (fileExists) scheme.onSurface else dsh.textDisabled,
-                                modifier = Modifier.size(22.dp)
-                            )
-                        }
-                    }
+                        onClick = { seekTo(currentPosMs - 5_000L) },
+                        tier = GlassTier.Card,
+                        visualSize = 52.dp,
+                        iconSize = 22.dp,
+                        iconTint = if (fileExists) scheme.onSurface else dsh.textDisabled
+                    )
 
                     DshPrimaryButton(
                         label = if (isPlaying) "Pause" else "Play",
                         icon = if (isPlaying) DshIcons.Pause else DshIcons.PlayArrow,
-                        enabled = fileExists,
+                        enabled = fileExists && isPrepared,
                         onClick = ::togglePlayPause,
                         minHeight = 56.dp,
                         modifier = Modifier.weight(1f)
                     )
 
-                    GlassSurface(
-                        modifier = Modifier.size(52.dp),
-                        tier = GlassTier.Card,
-                        circle = true,
+                    GlassIconButton(
+                        icon = DshIcons.Forward10,
+                        contentDescription = "Forward 10 seconds",
                         enabled = fileExists,
-                        onClick = { seekTo(currentPosMs + 10_000L) }
-                    ) {
-                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = DshIcons.Forward10,
-                                contentDescription = "Forward 10 seconds",
-                                tint = if (fileExists) scheme.onSurface else dsh.textDisabled,
-                                modifier = Modifier.size(22.dp)
-                            )
-                        }
-                    }
+                        onClick = { seekTo(currentPosMs + 10_000L) },
+                        tier = GlassTier.Card,
+                        visualSize = 52.dp,
+                        iconSize = 22.dp,
+                        iconTint = if (fileExists) scheme.onSurface else dsh.textDisabled
+                    )
                 }
 
                 // Playback speed (floats directly without a nested outer glass card)
@@ -398,27 +504,29 @@ fun PlaybackScreen(
                     title = "Lecture notes",
                     contentPadding = PaddingValues(0.dp)
                 ) {
-                    GlassSurface(
-                        modifier = Modifier.fillMaxWidth(),
-                        tier = GlassTier.Pill,
-                        shape = AppShape.radiusLg,
-                        onClick = { showNotesSheet = true },
-                        contentPadding = PaddingValues(16.dp)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = 48.dp)
+                            .clickable(
+                                role = Role.Button,
+                                onClickLabel = "Edit lecture notes",
+                                onClick = { showNotesSheet = true }
+                            )
+                            .padding(16.dp)
                     ) {
-                        Column(modifier = Modifier.fillMaxWidth()) {
-                            if (recording.notes.isBlank()) {
-                                Text(
-                                    text = "Tap to add lecture notes, summary points, or #tags…",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = dsh.textTertiary
-                                )
-                            } else {
-                                Text(
-                                    text = recording.notes,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = scheme.onSurface
-                                )
-                            }
+                        if (recording.notes.isBlank()) {
+                            Text(
+                                text = "Tap to add lecture notes, summary points, or #tags…",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = dsh.textTertiary
+                            )
+                        } else {
+                            Text(
+                                text = recording.notes,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = scheme.onSurface
+                            )
                         }
                     }
                 }
@@ -435,7 +543,7 @@ fun PlaybackScreen(
                     )
 
                     DshSecondaryButton(
-                        label = if (isExporting) "Exporting…" else "Export audio (.m4a)",
+                        label = if (isExporting) "Exporting…" else "Export (.m4a)",
                         icon = DshIcons.Save,
                         enabled = fileExists && !isExporting,
                         onClick = {
@@ -464,6 +572,7 @@ fun PlaybackScreen(
 
     if (showNotesSheet) {
         NotesEditorSheet(
+            recordingId = recording.id,
             initialNotes = recording.notes,
             initialTags = recording.tags,
             onSave = { notes, tags ->
@@ -482,7 +591,7 @@ fun PlaybackScreen(
             danger = true,
             onConfirm = {
                 showDeleteDialog = false
-                runCatching { mediaPlayerRef?.let { if (it.isPlaying) it.stop() } }
+                releaseMediaPlayer()
                 onDeleteRecording(recording.id)
                 onDismiss()
             },
@@ -494,18 +603,35 @@ fun PlaybackScreen(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun NotesEditorSheet(
+    recordingId: String,
     initialNotes: String,
     initialTags: List<String>,
     onSave: (String, List<String>) -> Unit,
     onDismiss: () -> Unit
 ) {
-    var notes by remember(initialNotes) { mutableStateOf(initialNotes) }
-    var tagInput by remember { mutableStateOf("") }
-    val tags = remember(initialTags) {
-        mutableStateListOf<String>().apply { addAll(initialTags) }
+    var notes by rememberSaveable(recordingId) { mutableStateOf(initialNotes) }
+    var tagInput by rememberSaveable(recordingId) { mutableStateOf("") }
+    val tags = rememberSaveable(
+        recordingId,
+        saver = listSaver(
+            save = { it.toList() },
+            restore = { it.toMutableStateList() }
+        )
+    ) {
+        initialTags.toMutableStateList()
     }
+    var requestedInitialFocus by rememberSaveable(recordingId) { mutableStateOf(false) }
+    val notesFocusRequester = remember { FocusRequester() }
+    val scrollState = rememberScrollState()
     val scheme = MaterialTheme.colorScheme
-    val surfaces = ClassRecorderTheme.surfaces
+
+    LaunchedEffect(recordingId) {
+        if (!requestedInitialFocus) {
+            requestedInitialFocus = true
+            delay(150L)
+            runCatching { notesFocusRequester.requestFocus() }
+        }
+    }
 
     fun addTag() {
         val cleaned = tagInput.trim().removePrefix("#").trim()
@@ -522,12 +648,14 @@ private fun NotesEditorSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(scrollState)
                 .padding(horizontal = AppSpace.sheetGutter),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             DshTextField(
                 value = notes,
                 onValueChange = { notes = it },
+                modifier = Modifier.focusRequester(notesFocusRequester),
                 label = "Lecture notes",
                 placeholder = "Key takeaways, exam topics, timestamps…",
                 singleLine = false,
@@ -561,13 +689,19 @@ private fun NotesEditorSheet(
                 ) {
                     tags.forEach { tag ->
                         Box(
-                            modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
+                            modifier = Modifier
+                                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                                .clip(CircleShape)
+                                .clickable(
+                                    role = Role.Button,
+                                    onClickLabel = "Remove $tag",
+                                    onClick = { tags.remove(tag) }
+                                ),
                             contentAlignment = Alignment.Center
                         ) {
                             GlassSurface(
                                 tier = GlassTier.Pill,
                                 stadium = true,
-                                onClick = { tags.remove(tag) },
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 7.dp)
                             ) {
                                 Row(
@@ -577,11 +711,11 @@ private fun NotesEditorSheet(
                                     Text(
                                         text = "#$tag",
                                         style = MaterialTheme.typography.labelMedium,
-                                        color = if (surfaces.darkTheme) scheme.onSurface else scheme.onSurfaceVariant
+                                        color = scheme.onSurfaceVariant
                                     )
                                     Icon(
                                         imageVector = DshIcons.Close,
-                                        contentDescription = "Remove $tag",
+                                        contentDescription = null,
                                         modifier = Modifier.size(14.dp),
                                         tint = scheme.onSurfaceVariant
                                     )

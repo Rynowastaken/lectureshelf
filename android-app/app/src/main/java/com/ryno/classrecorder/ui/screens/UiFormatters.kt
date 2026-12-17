@@ -11,6 +11,12 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 object UiFormatters {
+    private const val MAX_PATH_SEGMENT_LENGTH = 100
+    private val WINDOWS_RESERVED_NAMES = setOf(
+        "CON", "PRN", "AUX", "NUL",
+        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
+    )
     private val SAMPLE_PREVIEW_DATE: LocalDate = LocalDate.of(2026, 11, 18)
     private val TIME_RANGE_SPLITTER = Regex("""\s*(?:~|～|–|—|-)\s*""")
     private val CLOCK_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm", Locale.US)
@@ -91,7 +97,8 @@ object UiFormatters {
     }
 
     /**
-     * Sanitizes filesystem-unsafe characters identically to Rust's `sanitize_segment`.
+     * Sanitizes filesystem-unsafe characters identically to Rust's `sanitize_segment`,
+     * capping length to 100 characters and neutralizing Windows reserved device names.
      */
     fun sanitizePathSegment(raw: String, fallback: String = "Uncategorized"): String {
         val cleaned = buildString(raw.length) {
@@ -104,7 +111,19 @@ object UiFormatters {
                 }
             }
         }.trim('.').trim()
-        return cleaned.ifEmpty { fallback }
+        val capped = cleaned.ifEmpty { fallback }.take(MAX_PATH_SEGMENT_LENGTH).trimEnd('.', ' ')
+        val nonEmpty = capped.ifEmpty { fallback.take(MAX_PATH_SEGMENT_LENGTH) }
+        val dotIdx = nonEmpty.indexOf('.')
+        val stem = (if (dotIdx >= 0) nonEmpty.substring(0, dotIdx) else nonEmpty).uppercase(Locale.ROOT)
+        return if (stem in WINDOWS_RESERVED_NAMES) {
+            if (dotIdx >= 0) {
+                "${nonEmpty.substring(0, dotIdx)}_${nonEmpty.substring(dotIdx)}".take(MAX_PATH_SEGMENT_LENGTH)
+            } else {
+                "${nonEmpty.take(MAX_PATH_SEGMENT_LENGTH - 1)}_"
+            }
+        } else {
+            nonEmpty
+        }
     }
 
     /**
@@ -139,9 +158,9 @@ object UiFormatters {
     fun previewFilename(
         template: String,
         dateFormat: String,
-        courseName: String = "大學之道",
-        room: String = "3309",
-        teacher: String = "何昕家",
+        courseName: String = "Intro to Algorithms",
+        room: String = "Room 204",
+        teacher: String = "Instructor",
         slot: String = "3",
         date: LocalDate = SAMPLE_PREVIEW_DATE,
         timeText: String = "1015"

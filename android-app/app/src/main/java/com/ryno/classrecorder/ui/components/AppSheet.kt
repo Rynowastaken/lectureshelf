@@ -6,6 +6,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
@@ -13,10 +14,13 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
@@ -25,7 +29,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -46,6 +50,7 @@ import com.ryno.classrecorder.ui.theme.AppShape
 import com.ryno.classrecorder.ui.theme.AppSpace
 import com.ryno.classrecorder.ui.theme.ClassRecorderTheme
 import com.ryno.classrecorder.ui.theme.GlassTier
+import com.ryno.classrecorder.ui.theme.tabular
 import kotlin.math.roundToInt
 
 /**
@@ -77,7 +82,7 @@ fun AppSheet(
         val view = LocalView.current
         var windowBlurReady by remember { mutableStateOf(false) }
 
-        SideEffect {
+        LaunchedEffect(view, surfaces.blurEnabled, reduced, sheetStyle.blurs, sheetStyle.blurSigma) {
             val dialogWindow = (view.parent as? DialogWindowProvider)?.window
             if (dialogWindow != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 dialogWindow.isNavigationBarContrastEnforced = false
@@ -96,27 +101,37 @@ fun AppSheet(
                 } else {
                     windowBlurReady = false
                 }
+            } else {
+                if (dialogWindow != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    dialogWindow.clearFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
+                    runCatching { dialogWindow.setBackgroundBlurRadius(0) }
+                }
+                windowBlurReady = false
             }
         }
 
         CompositionLocalProvider(LocalWindowBlurActive provides windowBlurReady) {
             GlassSurface(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .statusBarsPadding(),
                 tier = GlassTier.Sheet,
                 shape = AppShape.sheetTop
             ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .navigationBarsPadding()
-                        .imePadding()
-                        .padding(bottom = 16.dp)
-                ) {
-                    SheetDragHandle(onDismiss = onDismiss)
-                    if (!title.isNullOrBlank()) {
-                        SheetHeader(title = title)
+                BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                    val (startInset, endInset) = rememberSafeSideInsets(maxWidth)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime))
+                            .padding(start = startInset, end = endInset, bottom = 16.dp)
+                    ) {
+                        SheetDragHandle(onDismiss = onDismiss)
+                        if (!title.isNullOrBlank()) {
+                            SheetHeader(title = title)
+                        }
+                        content()
                     }
-                    content()
                 }
             }
         }
@@ -239,7 +254,7 @@ fun SheetGroup(
         if (!title.isNullOrBlank()) {
             Text(
                 text = title,
-                style = MaterialTheme.typography.labelLarge,
+                style = MaterialTheme.typography.labelLarge.tabular(),
                 color = dsh.textTertiary,
                 modifier = Modifier
                     .padding(start = 8.dp, end = 8.dp, bottom = 8.dp)

@@ -14,13 +14,16 @@ import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
@@ -28,19 +31,15 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.layer.drawLayer
-import androidx.compose.ui.graphics.rememberGraphicsLayer
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.heading
@@ -64,7 +63,7 @@ import kotlinx.coroutines.CancellationException
  * Secondary full-screen page frame ported from DSH Go's AppPage in page_frame.dart.
  *
  * Includes built-in Android predictive-back gesture handling, TalkBack & pointer isolation,
- * live GPU [rememberGraphicsLayer] capture for Chrome blur, and feathered system-bar veils.
+ * DshBackdrop Chrome glass refraction, and feathered system-bar veils.
  */
 @Composable
 fun AppPage(
@@ -78,10 +77,23 @@ fun AppPage(
     val density = LocalDensity.current
     val reduced = ClassRecorderTheme.reducedMotion
     val listState = rememberLazyListState()
-    val backdropLayer = rememberGraphicsLayer()
     val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-    val barHeight = 56.dp
+    val contentBottom = WindowInsets.navigationBars
+        .union(WindowInsets.ime)
+        .asPaddingValues()
+        .calculateBottomPadding()
+    val titleLineHeight = MaterialTheme.typography.titleMedium.lineHeight
+    val minBarHeight = with(density) {
+        val pillBandHeight = if (titleLineHeight.isSp) titleLineHeight.toDp() + 26.dp else 56.dp
+        maxOf(56.dp, pillBandHeight)
+    }
+    var measuredBarHeightPx by remember { mutableIntStateOf(0) }
+    val barHeight = if (measuredBarHeightPx > 0) {
+        maxOf(minBarHeight, with(density) { measuredBarHeightPx.toDp() })
+    } else {
+        minBarHeight
+    }
     val topReserved = statusTop + barHeight
 
     var backProgress by remember { mutableFloatStateOf(0f) }
@@ -149,19 +161,12 @@ fun AppPage(
 
             LazyColumn(
                 state = listState,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .drawWithContent {
-                        backdropLayer.record {
-                            this@drawWithContent.drawContent()
-                        }
-                        drawLayer(backdropLayer)
-                    },
+                modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(
                     start = startInset,
                     end = endInset,
                     top = topReserved,
-                    bottom = navBottom + 44.dp
+                    bottom = contentBottom + 44.dp
                 )
             ) {
                 item(key = "__app_page_header__") {
@@ -204,7 +209,7 @@ fun AppPage(
 
             BackdropVeil(
                 fromTop = true,
-                solidHeight = statusTop,
+                solidHeight = topReserved,
                 feather = 28.dp,
                 alpha = veilAlpha,
                 modifier = Modifier.align(Alignment.TopCenter)
@@ -218,63 +223,68 @@ fun AppPage(
                 modifier = Modifier.align(Alignment.BottomCenter)
             )
 
-            CompositionLocalProvider(LocalBackdropLayer provides backdropLayer) {
-                Row(
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .padding(top = statusTop)
-                        .fillMaxWidth()
-                        .height(barHeight)
-                        .padding(
-                            start = AppSpace.floatInset + startInset,
-                            end = AppSpace.floatInset + endInset
-                        ),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    GlassIconButton(
-                        icon = DshIcons.ArrowBack,
-                        contentDescription = "Back",
-                        onClick = onBack
-                    )
-
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .padding(horizontal = 8.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        if (barTitleProgress > 0.01f) {
-                            GlassSurface(
-                                tier = GlassTier.Chrome,
-                                stadium = true,
-                                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 9.dp),
-                                modifier = Modifier.graphicsLayer {
-                                    alpha = barTitleProgress
-                                    translationY = titleSlideOffsetPx
-                                }
-                            ) {
-                                Text(
-                                    text = title,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    textAlign = TextAlign.Center
-                                )
-                            }
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = statusTop)
+                    .fillMaxWidth()
+                    .defaultMinSize(minHeight = minBarHeight)
+                    .onSizeChanged { sz ->
+                        if (sz.height > 0 && sz.height != measuredBarHeightPx) {
+                            measuredBarHeightPx = sz.height
                         }
                     }
+                    .padding(
+                        start = AppSpace.floatInset + startInset,
+                        end = AppSpace.floatInset + endInset,
+                        top = 4.dp,
+                        bottom = 4.dp
+                    ),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                GlassIconButton(
+                    icon = DshIcons.ArrowBack,
+                    contentDescription = "Back",
+                    onClick = onBack
+                )
 
-                    Box(
-                        modifier = Modifier.sizeIn(minWidth = 48.dp),
-                        contentAlignment = Alignment.CenterEnd
-                    ) {
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            content = actions
-                        )
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(horizontal = 8.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (barTitleProgress > 0.01f) {
+                        GlassSurface(
+                            tier = GlassTier.Chrome,
+                            stadium = true,
+                            contentPadding = PaddingValues(horizontal = 18.dp, vertical = 9.dp),
+                            modifier = Modifier.graphicsLayer {
+                                alpha = barTitleProgress
+                                translationY = titleSlideOffsetPx
+                            }
+                        ) {
+                            Text(
+                                text = title,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                textAlign = TextAlign.Center
+                            )
+                        }
                     }
+                }
+
+                Box(
+                    modifier = Modifier.sizeIn(minWidth = 48.dp),
+                    contentAlignment = Alignment.CenterEnd
+                ) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        content = actions
+                    )
                 }
             }
         }

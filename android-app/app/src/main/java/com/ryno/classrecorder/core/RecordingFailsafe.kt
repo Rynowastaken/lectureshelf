@@ -3,10 +3,13 @@ package com.ryno.classrecorder.core
 import android.content.Context
 import android.media.MediaMetadataRetriever
 import android.util.Log
+import com.ryno.classrecorder.ui.screens.UiFormatters
 import org.json.JSONObject
 import java.io.File
 import java.io.StringReader
 import java.io.StringWriter
+import java.security.MessageDigest
+import java.util.Locale
 import java.util.Properties
 
 internal data class RecordingCheckpoint(
@@ -23,15 +26,87 @@ object RecordingFailsafe {
     private const val TAG = "RecordingFailsafe"
     private const val CHECKPOINT_FILE = "active_recording_checkpoint.properties"
     private const val PENDING_PREFIX = "pending_complete_"
+    private val checkpointLock = Any()
+
+    internal fun sha256Hex(input: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
+        return buildString(digest.size * 2) {
+            for (b in digest) {
+                append(String.format(Locale.US, "%02x", b))
+            }
+        }
+    }
 
     private fun writeAtomically(target: File, content: String) {
-        target.parentFile?.mkdirs()
-        val tmp = File(target.parentFile, "${target.name}.tmp")
-        tmp.writeText(content)
-        if (!tmp.renameTo(target)) {
-            target.writeText(content)
-            tmp.delete()
+        val parent = target.parentFile
+        parent?.mkdirs()
+        val prefix = "${target.name}.".let { if (it.length >= 3) it else "${it}tmp" }
+        val tmp = File.createTempFile(prefix, ".tmp", parent)
+        try {
+            tmp.writeText(content)
+            if (!tmp.renameTo(target)) {
+                target.writeText(content)
+                tmp.delete()
+            }
+        } catch (t: Throwable) {
+            runCatching { tmp.delete() }
+            throw t
         }
+    }
+
+    internal fun moveFileAtomically(src: File, dst: File): Boolean {
+        if (!src.exists() || src.length() <= 0L) return false
+        if (runCatching { src.canonicalFile == dst.canonicalFile }.getOrDefault(false)) return true
+        val parent = dst.parentFile ?: return false
+        parent.mkdirs()
+        val expectedLen = src.length()
+        if ((!dst.exists() || dst.length() == 0L) && src.renameTo(dst) && dst.exists() && dst.length() == expectedLen) {
+            return true
+        }
+        val prefix = "${dst.name}.".let { if (it.length >= 3) it else "${it}tmp" }
+        val tmp = File.createTempFile(prefix, ".tmp", parent)
+        return try {
+            src.copyTo(tmp, overwrite = true)
+            if (tmp.length() == expectedLen && tmp.renameTo(dst) && dst.exists() && dst.length() == expectedLen) {
+                runCatching { src.delete() }
+                true
+            } else {
+                runCatching { tmp.delete() }
+                false
+            }
+        } catch (_: Throwable) {
+            runCatching { tmp.delete() }
+            false
+        }
+    }
+
+    internal fun resolveOrRecoverAudioFile(
+        filesDir: File,
+        rec: RecordingRecord,
+        checkpoint: RecordingCheckpoint?
+    ): File? {
+        val primary = File(rec.filePath)
+        if (primary.exists() && primary.length() > 0L) return primary
+
+        val rawName = primary.name
+        val sanitizedName = UiFormatters.sanitizePathSegment(rawName, "recording_${rec.id}.m4a")
+        val candidates = linkedSetOf<File>()
+        checkpoint?.takeIf { it.id == rec.id }?.filePath?.takeIf { it.isNotBlank() }?.let {
+            candidates.add(File(it))
+        }
+        candidates.add(File(filesDir, "Recordings/Fallback/$sanitizedName"))
+        if (rawName.isNotBlank() && rawName != sanitizedName) {
+            candidates.add(File(filesDir, "Recordings/Fallback/$rawName"))
+        }
+
+        for (candidate in candidates) {
+            if (candidate.exists() && candidate.length() > 0L) {
+                if (moveFileAtomically(candidate, primary)) {
+                    return primary
+                }
+            }
+        }
+        return null
     }
 
     private fun encodeProperties(vararg pairs: Pair<String, String>): String {
@@ -50,49 +125,55 @@ object RecordingFailsafe {
     }
 
     internal fun saveCheckpoint(filesDir: File, id: String, filePath: String, elapsedMs: Long) {
-        runCatching {
-            val payload = encodeProperties(
-                "id" to id,
-                "filePath" to filePath,
-                "elapsedMs" to elapsedMs.coerceAtLeast(0L).toString()
-            )
-            writeAtomically(File(filesDir, CHECKPOINT_FILE), payload)
+        synchronized(checkpointLock) {
+            runCatching {
+                val payload = encodeProperties(
+                    "id" to id,
+                    "filePath" to filePath,
+                    "elapsedMs" to elapsedMs.coerceAtLeast(0L).toString()
+                )
+                writeAtomically(File(filesDir, CHECKPOINT_FILE), payload)
+            }
         }
     }
 
-    internal fun loadCheckpoint(filesDir: File): RecordingCheckpoint? = runCatching {
-        val file = File(filesDir, CHECKPOINT_FILE)
-        if (!file.exists()) return@runCatching null
-        val props = decodeProperties(file.readText())
-        val id = props.getProperty("id", "").trim()
-        if (id.isEmpty()) return@runCatching null
-        RecordingCheckpoint(
-            id = id,
-            filePath = props.getProperty("filePath", ""),
-            elapsedMs = props.getProperty("elapsedMs", "0").toLongOrNull()?.coerceAtLeast(0L) ?: 0L
-        )
-    }.getOrNull()
-
-    internal fun clearCheckpoint(filesDir: File, expectedId: String? = null) {
+    internal fun loadCheckpoint(filesDir: File): RecordingCheckpoint? = synchronized(checkpointLock) {
         runCatching {
             val file = File(filesDir, CHECKPOINT_FILE)
-            if (!file.exists()) return@runCatching
-            if (expectedId != null) {
-                val current = loadCheckpoint(filesDir)
-                if (current != null && current.id != expectedId) return@runCatching
+            if (!file.exists()) return@runCatching null
+            val props = decodeProperties(file.readText())
+            val id = props.getProperty("id", "").trim()
+            if (id.isEmpty()) return@runCatching null
+            RecordingCheckpoint(
+                id = id,
+                filePath = props.getProperty("filePath", ""),
+                elapsedMs = props.getProperty("elapsedMs", "0").toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+            )
+        }.getOrNull()
+    }
+
+    internal fun clearCheckpoint(filesDir: File, expectedId: String? = null) {
+        synchronized(checkpointLock) {
+            runCatching {
+                val file = File(filesDir, CHECKPOINT_FILE)
+                if (!file.exists()) return@runCatching
+                if (expectedId != null) {
+                    val current = loadCheckpoint(filesDir)
+                    if (current != null && current.id != expectedId) return@runCatching
+                }
+                file.delete()
             }
-            file.delete()
         }
     }
 
     internal fun savePendingCompletion(filesDir: File, id: String, durationMs: Long) {
         runCatching {
-            val safeId = id.replace(Regex("[^A-Za-z0-9._-]"), "_")
+            val hashedId = sha256Hex(id)
             val payload = encodeProperties(
                 "id" to id,
                 "durationMs" to durationMs.coerceAtLeast(0L).toString()
             )
-            writeAtomically(File(filesDir, "$PENDING_PREFIX$safeId.properties"), payload)
+            writeAtomically(File(filesDir, "$PENDING_PREFIX$hashedId.properties"), payload)
         }
     }
 
@@ -185,9 +266,9 @@ object RecordingFailsafe {
             val recordings = JsonModels.parseRecordings(listObj.optJSONArray("data"))
             for (rec in recordings) {
                 if (rec.status != "recording" || rec.id == activeRecordingId) continue
-                val file = File(rec.filePath)
-                if (file.exists() && file.length() > 0L) {
-                    val probed = probeAudioDurationMs(rec.filePath)
+                val file = resolveOrRecoverAudioFile(ctx.filesDir, rec, checkpoint)
+                if (file != null && file.exists() && file.length() > 0L) {
+                    val probed = probeAudioDurationMs(file.absolutePath)
                     val cpMs = if (checkpoint?.id == rec.id) checkpoint.elapsedMs else null
                     val durationMs = resolveRecoveredDurationMs(file, rec.startedAt, cpMs, probed)
                     val ok = runCatching {

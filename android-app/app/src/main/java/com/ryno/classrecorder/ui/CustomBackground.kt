@@ -10,6 +10,9 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import java.io.File
 import java.io.FileOutputStream
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 
 /**
  * The user's custom background image.
@@ -27,7 +30,9 @@ object CustomBackground {
     private const val DIR = "background"
     private const val FILE = "custom_background.jpg"
     private const val MAX_EDGE = 1440
+    private const val BLUR_MAX_EDGE = 480
     private const val JPEG_QUALITY = 88
+    private const val MAX_SOURCE_BYTES = 25L * 1024L * 1024L // 25 MiB
 
     private fun dir(context: Context): File =
         File(context.filesDir, DIR).apply { if (!exists()) mkdirs() }
@@ -39,62 +44,143 @@ object CustomBackground {
      * Returns the stored path, or null when the image could not be decoded.
      */
     fun save(context: Context, uri: Uri): String? {
-        val source = context.contentResolver.openInputStream(uri) ?: return null
-        // Decode bounds first so a huge image is never fully allocated.
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        source.use { BitmapFactory.decodeStream(it, null, bounds) }
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        val parentDir = dir(context)
+        var sourceTemp: File? = null
+        var decoded: Bitmap? = null
+        var oriented: Bitmap? = null
+        val out = File(parentDir, FILE)
+        val outTmp = File(parentDir, "$FILE.tmp")
 
-        var scale = 1
-        while (bounds.outWidth / scale > MAX_EDGE || bounds.outHeight / scale > MAX_EDGE) {
-            scale *= 2
-        }
-
-        val target = context.contentResolver.openInputStream(uri) ?: return null
-        val decoded = target.use {
-            BitmapFactory.decodeStream(
-                it,
-                null,
-                BitmapFactory.Options().apply { inSampleSize = scale }
-            )
-        } ?: return null
-
-        // Honour the EXIF orientation. A photo taken in portrait is stored
-        // landscape with an orientation tag; ignoring it draws the user's
-        // wallpaper on its side.
-        val oriented = applyExifOrientation(context, uri, decoded)
-        if (oriented !== decoded) decoded.recycle()
-
-        val out = file(context)
         return try {
-            FileOutputStream(out).use { stream ->
-                oriented.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, stream)
+            sourceTemp = copyUriToTempFile(context, uri, parentDir) ?: return null
+
+            // Decode bounds first so a huge image is never fully allocated.
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(sourceTemp.absolutePath, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+            var scale = 1
+            while (bounds.outWidth / scale > MAX_EDGE || bounds.outHeight / scale > MAX_EDGE) {
+                scale *= 2
             }
-            oriented.recycle()
+
+            decoded = BitmapFactory.decodeFile(
+                sourceTemp.absolutePath,
+                BitmapFactory.Options().apply { inSampleSize = scale }
+            ) ?: return null
+
+            // Honour all 8 EXIF orientations (rotations, flips, transposes).
+            oriented = applyExifOrientation(sourceTemp, decoded)
+            if (oriented !== decoded) {
+                decoded.recycle()
+                decoded = null
+            }
+
+            val compressed = FileOutputStream(outTmp).use { stream ->
+                val ok = oriented.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, stream)
+                if (ok) {
+                    stream.flush()
+                    runCatching { stream.fd.sync() }
+                }
+                ok
+            }
+            if (!compressed) {
+                runCatching { outTmp.delete() }
+                return null
+            }
+
+            try {
+                Files.move(
+                    outTmp.toPath(),
+                    out.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE
+                )
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(
+                    outTmp.toPath(),
+                    out.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING
+                )
+            }
             out.absolutePath
-        } catch (t: Throwable) {
-            oriented.recycle()
+        } catch (_: Throwable) {
+            runCatching { outTmp.delete() }
             null
+        } finally {
+            if (oriented != null && !oriented.isRecycled) {
+                oriented.recycle()
+            }
+            if (decoded != null && decoded !== oriented && !decoded.isRecycled) {
+                decoded.recycle()
+            }
+            if (sourceTemp != null) {
+                runCatching { sourceTemp.delete() }
+            }
         }
     }
 
-    private fun applyExifOrientation(context: Context, uri: Uri, bitmap: Bitmap): Bitmap {
-        val degrees = runCatching {
-            val stream = context.contentResolver.openInputStream(uri) ?: return@runCatching 0
-            stream.use {
-                when (ExifInterface(it).getAttributeInt(
-                    ExifInterface.TAG_ORIENTATION,
-                    ExifInterface.ORIENTATION_NORMAL
-                )) {
-                    ExifInterface.ORIENTATION_ROTATE_90 -> 90
-                    ExifInterface.ORIENTATION_ROTATE_180 -> 180
-                    ExifInterface.ORIENTATION_ROTATE_270 -> 270
-                    else -> 0
+    private fun copyUriToTempFile(context: Context, uri: Uri, parentDir: File): File? {
+        val tempFile = File.createTempFile("custom_bg_src_", ".tmp", parentDir)
+        var succeeded = false
+        return try {
+            val input = context.contentResolver.openInputStream(uri) ?: return null
+            input.use { src ->
+                FileOutputStream(tempFile).use { dst ->
+                    val buffer = ByteArray(16 * 1024)
+                    var total = 0L
+                    while (true) {
+                        val n = src.read(buffer)
+                        if (n < 0) break
+                        total += n
+                        if (total > MAX_SOURCE_BYTES) {
+                            return null
+                        }
+                        dst.write(buffer, 0, n)
+                    }
+                    dst.flush()
                 }
             }
-        }.getOrDefault(0)
-        if (degrees == 0) return bitmap
-        val matrix = Matrix().apply { postRotate(degrees.toFloat()) }
+            if (tempFile.length() <= 0L) {
+                null
+            } else {
+                succeeded = true
+                tempFile
+            }
+        } catch (_: Throwable) {
+            null
+        } finally {
+            if (!succeeded) {
+                runCatching { tempFile.delete() }
+            }
+        }
+    }
+
+    private fun applyExifOrientation(sourceFile: File, bitmap: Bitmap): Bitmap {
+        val orientation = runCatching {
+            ExifInterface(sourceFile.absolutePath).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL
+            )
+        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
+        val matrix = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.setScale(-1f, 1f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.setRotate(180f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.setScale(1f, -1f)
+            ExifInterface.ORIENTATION_TRANSPOSE -> {
+                matrix.setRotate(90f)
+                matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.setRotate(90f)
+            ExifInterface.ORIENTATION_TRANSVERSE -> {
+                matrix.setRotate(-90f)
+                matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.setRotate(270f)
+            else -> return bitmap
+        }
         return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
     }
 
@@ -107,22 +193,40 @@ object CustomBackground {
      * survives being composited into the recorded GraphicsLayer that the glass
      * samples — a renderEffect on a sibling layer does not end up inside that
      * layer, which is why the wallpaper still looked sharp.
-     *
-     * The blur is a stack blur done once at load: roughly dsh-Go's 24dp sigma,
-     * scaled to the stored image so it looks the same on any density.
      */
     fun load(context: Context, blurStrength: Float): ImageBitmap? {
         val path = AppearancePreferences.loadBackgroundPath(context) ?: return null
-        val bytes = runCatching { File(path).readBytes() }.getOrNull() ?: return null
-        val bitmap = runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }
-            .getOrNull() ?: return null
+        val backgroundFile = File(path)
+        if (!AppearancePreferences.isInsideBackgroundDir(context, backgroundFile)) return null
+        if (!backgroundFile.isFile || !backgroundFile.canRead()) return null
+        val fileLength = backgroundFile.length()
+        if (fileLength <= 0L || fileLength > MAX_SOURCE_BYTES) return null
+
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        runCatching { BitmapFactory.decodeFile(backgroundFile.absolutePath, bounds) }
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+        var scale = 1
+        while (bounds.outWidth / scale > MAX_EDGE || bounds.outHeight / scale > MAX_EDGE) {
+            scale *= 2
+        }
+
+        val bitmap = runCatching {
+            BitmapFactory.decodeFile(
+                backgroundFile.absolutePath,
+                BitmapFactory.Options().apply { inSampleSize = scale }
+            )
+        }.getOrNull() ?: return null
+
         val radius = radiusFor(blurStrength, bitmap.width, bitmap.height)
         val blurred = if (radius > 0) {
             runCatching { blur(bitmap, radius) }.getOrNull() ?: bitmap
         } else {
             bitmap
         }
-        if (blurred !== bitmap) bitmap.recycle()
+        if (blurred !== bitmap && !bitmap.isRecycled) {
+            bitmap.recycle()
+        }
         return blurred.asImageBitmap()
     }
 
@@ -134,6 +238,7 @@ object CustomBackground {
      * equally frosted, instead of the small one turning to mush.
      */
     fun radiusFor(strength: Float, width: Int, height: Int): Int {
+        if (!strength.isFinite()) return 0
         val s = strength.coerceIn(0f, 1f)
         if (s <= 0.01f) return 0
         val longEdge = maxOf(width, height).coerceAtLeast(1)
@@ -142,18 +247,38 @@ object CustomBackground {
         return (longEdge * 0.03f * s).toInt().coerceAtLeast(1)
     }
 
-    // The radius now comes from radiusFor(), driven by the user's slider.
-
     /**
-     * A box blur, three passes, which approximates a gaussian closely enough for
-     * a background wash and runs in O(n) per pass. RenderScript is deprecated and
-     * android.graphics has no public blur, so this is the portable option.
+     * Downscales to <= [BLUR_MAX_EDGE]px on the long edge before running an O(n)
+     * separable box blur, keeping heap usage bounded and recycling intermediate
+     * bitmaps in a finally block.
      */
     private fun blur(source: Bitmap, radius: Int): Bitmap {
         if (radius < 1) return source
-        var current = source.copy(Bitmap.Config.ARGB_8888, true) ?: return source
-        current = boxBlurPass(current, radius)
-        return current
+        val longEdge = maxOf(source.width, source.height).coerceAtLeast(1)
+        val needsDownscale = longEdge > BLUR_MAX_EDGE
+        val scaleRatio = if (needsDownscale) BLUR_MAX_EDGE.toFloat() / longEdge.toFloat() else 1f
+        val targetW = (source.width * scaleRatio).toInt().coerceAtLeast(1)
+        val targetH = (source.height * scaleRatio).toInt().coerceAtLeast(1)
+        val scaledRadius = (radius * scaleRatio).toInt().coerceAtLeast(1)
+
+        var working: Bitmap? = null
+        var copied: Bitmap? = null
+        return try {
+            working = if (needsDownscale) {
+                Bitmap.createScaledBitmap(source, targetW, targetH, true)
+            } else {
+                source
+            }
+            copied = working.copy(Bitmap.Config.ARGB_8888, true) ?: return source
+            boxBlurPass(copied, scaledRadius)
+        } finally {
+            if (copied != null && !copied.isRecycled) {
+                copied.recycle()
+            }
+            if (working != null && working !== source && !working.isRecycled) {
+                working.recycle()
+            }
+        }
     }
 
     private fun boxBlurPass(input: Bitmap, radius: Int): Bitmap {
@@ -211,7 +336,6 @@ object CustomBackground {
 
         val result = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         result.setPixels(pixels, 0, w, 0, 0, w, h)
-        input.recycle()
         return result
     }
 
