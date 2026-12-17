@@ -1,5 +1,6 @@
 import org.gradle.api.GradleException
 import java.io.File
+import java.util.Locale
 
 plugins {
     id("com.android.application")
@@ -115,6 +116,138 @@ android {
                 "META-INF/LICENSE*",
                 "META-INF/NOTICE*"
             )
+        }
+    }
+}
+
+val nativeLibFileName = "libclass_recorder_core.so"
+
+androidComponents.onVariants { variant ->
+    val variantName = variant.name
+    val variantCap = variantName.replaceFirstChar { ch ->
+        if (ch.isLowerCase()) ch.titlecase(Locale.ROOT) else ch.toString()
+    }
+
+    val requiredAbis = linkedSetOf<String>().apply {
+        addAll(android.defaultConfig.ndk.abiFilters)
+        variant.productFlavors.forEach { (_, flavor) ->
+            android.productFlavors.findByName(flavor)?.ndk?.abiFilters?.let { addAll(it) }
+        }
+        variant.buildType?.let { buildType ->
+            android.buildTypes.findByName(buildType)?.ndk?.abiFilters?.let { addAll(it) }
+        }
+        if (android.splits.abi.isEnable) {
+            addAll(android.splits.abiFilters)
+        }
+        if (isEmpty()) {
+            add("arm64-v8a")
+        }
+    }.toList()
+
+    val sourceSetNames = linkedSetOf("main").apply {
+        variant.productFlavors.forEach { (_, flavor) -> add(flavor) }
+        variant.flavorName?.takeIf { it.isNotBlank() }?.let { add(it) }
+        variant.buildType?.takeIf { it.isNotBlank() }?.let { add(it) }
+        add(variantName)
+    }
+
+    val conventionalJniLibDirs = sourceSetNames.map { setName ->
+        File(projectDir, "src/$setName/jniLibs")
+    }
+    val jniLibsAllProvider = variant.sources.jniLibs?.all
+    val mainJniLibsDir = File(projectDir, "src/main/jniLibs")
+    val repoRootDir = rootProject.projectDir.parentFile ?: rootProject.projectDir
+
+    val verifyNativeLibsTask = tasks.register("verify${variantCap}NativeLibs") {
+        group = "verification"
+        description = "Verifies $nativeLibFileName exists and is non-empty for all required ABIs of $variantName."
+        mustRunAfter(tasks.matching { it.name == "clean" })
+        // Always re-verify so deleting a .so or running incremental builds cannot bypass this check.
+        outputs.upToDateWhen { false }
+
+        doLast {
+            val configuredDirs = jniLibsAllProvider?.orNull
+                ?.flatten()
+                ?.map { it.asFile }
+                .orEmpty()
+            val searchedDirs = (configuredDirs + conventionalJniLibDirs)
+                .map { it.canonicalFile }
+                .distinct()
+
+            val missingAbis = mutableListOf<String>()
+            val emptyAbis = mutableListOf<Pair<String, File>>()
+
+            for (abi in requiredAbis) {
+                val matchingFiles = searchedDirs
+                    .map { dir -> File(dir, "$abi/$nativeLibFileName") }
+                    .filter { it.isFile }
+
+                if (matchingFiles.none { it.length() > 0L }) {
+                    missingAbis += abi
+                    matchingFiles.firstOrNull()?.let { emptyFile ->
+                        emptyAbis += abi to emptyFile
+                    }
+                }
+            }
+
+            if (missingAbis.isNotEmpty()) {
+                val expectedPaths = missingAbis.joinToString("\n") { abi ->
+                    val expectedFile = File(mainJniLibsDir, "$abi/$nativeLibFileName")
+                    val displayPath = runCatching { expectedFile.relativeTo(repoRootDir).path }
+                        .getOrElse { expectedFile.path }
+                    "  - $displayPath"
+                }
+                val searchedPaths = searchedDirs.joinToString("\n") { dir ->
+                    val displayDir = runCatching { dir.relativeTo(repoRootDir).path }
+                        .getOrElse { dir.path }
+                    "  - $displayDir"
+                }
+                val emptyNote = if (emptyAbis.isNotEmpty()) {
+                    val details = emptyAbis.joinToString(", ") { (abi, file) ->
+                        val rel = runCatching { file.relativeTo(repoRootDir).path }.getOrElse { file.path }
+                        "$abi ($rel is 0 bytes)"
+                    }
+                    "Empty (0-byte) native library file(s) found: $details\n"
+                } else {
+                    ""
+                }
+                val rebuildCommand = if ("x86_64" in requiredAbis) {
+                    "./scripts/build-rust-android.sh --with-x86_64"
+                } else {
+                    "./scripts/build-rust-android.sh"
+                }
+
+                throw GradleException(
+                    buildString {
+                        appendLine("Missing required native library '$nativeLibFileName' for variant '$variantName'.")
+                        appendLine("Missing ABI(s): ${missingAbis.joinToString(", ")}")
+                        appendLine("Required ABI(s) for $variantName: ${requiredAbis.joinToString(", ")}")
+                        if (emptyNote.isNotEmpty()) {
+                            append(emptyNote)
+                        }
+                        appendLine("Expected path(s):")
+                        appendLine(expectedPaths)
+                        appendLine("Searched jniLibs directories for $variantName:")
+                        appendLine(searchedPaths)
+                        append("Rebuild the Rust native libraries before assembling or bundling:\n  $rebuildCommand")
+                    }
+                )
+            }
+        }
+    }
+
+    val packagingTaskNames = setOf(
+        "merge${variantCap}JniLibFolders",
+        "merge${variantCap}NativeLibs",
+        "package${variantCap}",
+        "package${variantCap}Bundle",
+        "bundle${variantCap}",
+        "assemble${variantCap}"
+    )
+
+    tasks.configureEach {
+        if (name in packagingTaskNames) {
+            dependsOn(verifyNativeLibsTask)
         }
     }
 }

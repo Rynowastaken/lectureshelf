@@ -67,9 +67,9 @@ data class DshSurfaces(
                 darkTheme = false,
                 blurEnabled = blurEnabled,
                 chrome = GlassStyle(
-                    fill = white.copy(alpha = 0.78f),
+                    fill = white.copy(alpha = 0.86f),
                     fallbackFill = n.mistLowest.copy(alpha = 0.96f),
-                    hairline = ink.copy(alpha = 0.08f),
+                    hairline = ink.copy(alpha = 0.11f),
                     rim = white.copy(alpha = 0.85f),
                     blurSigma = 18f,
                     shadows = listOf(
@@ -117,10 +117,10 @@ data class DshSurfaces(
                 darkTheme = true,
                 blurEnabled = blurEnabled,
                 chrome = GlassStyle(
-                    fill = smoke.copy(alpha = 0.80f),
+                    fill = smoke.copy(alpha = 0.88f),
                     fallbackFill = smoke.copy(alpha = 0.97f),
-                    hairline = white.copy(alpha = 0.09f),
-                    rim = white.copy(alpha = 0.12f),
+                    hairline = white.copy(alpha = 0.13f),
+                    rim = white.copy(alpha = 0.15f),
                     blurSigma = 18f,
                     shadows = listOf(
                         GlassShadow(color = black.copy(alpha = 0.35f), blurRadius = 24.dp, offsetY = 8.dp),

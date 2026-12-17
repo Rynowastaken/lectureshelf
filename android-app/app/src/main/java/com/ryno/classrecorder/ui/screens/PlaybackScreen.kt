@@ -25,7 +25,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -35,13 +37,17 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.toMutableStateList
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
@@ -108,8 +114,8 @@ fun PlaybackScreen(
     var currentPosMs by remember(recording.id) { mutableLongStateOf(0L) }
     var durationMs by remember(recording.id) { mutableLongStateOf(recording.durationMs.coerceAtLeast(1L)) }
     var speed by remember(recording.id) { mutableFloatStateOf(1.0f) }
-    var showNotesSheet by remember { mutableStateOf(false) }
-    var showDeleteDialog by remember { mutableStateOf(false) }
+    var showNotesSheet by rememberSaveable(recording.id) { mutableStateOf(false) }
+    var showDeleteDialog by rememberSaveable(recording.id) { mutableStateOf(false) }
     var decodedPeaks by remember(recording.id) { mutableStateOf<List<Float>>(emptyList()) }
     var fileExists by remember(recording.filePath) { mutableStateOf(true) }
     var fileSizeLabel by remember(recording.filePath) { mutableStateOf("…") }
@@ -566,6 +572,7 @@ fun PlaybackScreen(
 
     if (showNotesSheet) {
         NotesEditorSheet(
+            recordingId = recording.id,
             initialNotes = recording.notes,
             initialTags = recording.tags,
             onSave = { notes, tags ->
@@ -596,17 +603,35 @@ fun PlaybackScreen(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun NotesEditorSheet(
+    recordingId: String,
     initialNotes: String,
     initialTags: List<String>,
     onSave: (String, List<String>) -> Unit,
     onDismiss: () -> Unit
 ) {
-    var notes by remember(initialNotes) { mutableStateOf(initialNotes) }
-    var tagInput by remember { mutableStateOf("") }
-    val tags = remember(initialTags) {
-        mutableStateListOf<String>().apply { addAll(initialTags) }
+    var notes by rememberSaveable(recordingId) { mutableStateOf(initialNotes) }
+    var tagInput by rememberSaveable(recordingId) { mutableStateOf("") }
+    val tags = rememberSaveable(
+        recordingId,
+        saver = listSaver(
+            save = { it.toList() },
+            restore = { it.toMutableStateList() }
+        )
+    ) {
+        initialTags.toMutableStateList()
     }
+    var requestedInitialFocus by rememberSaveable(recordingId) { mutableStateOf(false) }
+    val notesFocusRequester = remember { FocusRequester() }
+    val scrollState = rememberScrollState()
     val scheme = MaterialTheme.colorScheme
+
+    LaunchedEffect(recordingId) {
+        if (!requestedInitialFocus) {
+            requestedInitialFocus = true
+            delay(150L)
+            runCatching { notesFocusRequester.requestFocus() }
+        }
+    }
 
     fun addTag() {
         val cleaned = tagInput.trim().removePrefix("#").trim()
@@ -623,12 +648,14 @@ private fun NotesEditorSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(scrollState)
                 .padding(horizontal = AppSpace.sheetGutter),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             DshTextField(
                 value = notes,
                 onValueChange = { notes = it },
+                modifier = Modifier.focusRequester(notesFocusRequester),
                 label = "Lecture notes",
                 placeholder = "Key takeaways, exam topics, timestamps…",
                 singleLine = false,

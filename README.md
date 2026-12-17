@@ -53,16 +53,19 @@ You can also download a timetable from `/api/class-schedule?download=1` and open
 
 <br>
 
-Needs JDK 17+, Android SDK 36, NDK r27+, Rust with `aarch64-linux-android`.
+Needs JDK 17+, Android SDK 36, NDK r27+ (including r29+), and Rust with `aarch64-linux-android` (plus `x86_64-linux-android` for debug/emulator builds).
 
 ```bash
 cargo test --manifest-path rust-core/Cargo.toml
-./scripts/build-rust-android.sh
+./scripts/build-rust-android.sh            # arm64-v8a (release)
+# or: ./scripts/build-rust-android.sh --with-x86_64  # arm64-v8a + x86_64 (debug / -PincludeX86_64=true)
 
 cd android-app
-./gradlew :app:testClassrecorderTestDebugUnitTest :app:assembleClassrecorderRelease
+./gradlew :app:testClassrecorderTestDebugUnitTest :app:assembleClassrecorderRelease -PallowDebugSigning=true
 ```
 
-Release builds use the debug key unless `KEYSTORE_PATH`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, and `KEY_PASSWORD` are set.
+Gradle verifies that `libclass_recorder_core.so` is present for every required ABI before packaging/assembling/bundling, while pure JVM unit tests (`test*UnitTest`) and `lint` can run without building the native libraries.
+
+Release builds require `KEYSTORE_PATH`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, and `KEY_PASSWORD`, or `-PallowDebugSigning=true` for a locally debug-signed release build.
 
 </details>

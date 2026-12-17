@@ -14,11 +14,13 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
@@ -27,7 +29,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -80,7 +82,7 @@ fun AppSheet(
         val view = LocalView.current
         var windowBlurReady by remember { mutableStateOf(false) }
 
-        SideEffect {
+        LaunchedEffect(view, surfaces.blurEnabled, reduced, sheetStyle.blurs, sheetStyle.blurSigma) {
             val dialogWindow = (view.parent as? DialogWindowProvider)?.window
             if (dialogWindow != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 dialogWindow.isNavigationBarContrastEnforced = false
@@ -99,6 +101,12 @@ fun AppSheet(
                 } else {
                     windowBlurReady = false
                 }
+            } else {
+                if (dialogWindow != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    dialogWindow.clearFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
+                    runCatching { dialogWindow.setBackgroundBlurRadius(0) }
+                }
+                windowBlurReady = false
             }
         }
 
@@ -115,8 +123,7 @@ fun AppSheet(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .navigationBarsPadding()
-                            .imePadding()
+                            .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime))
                             .padding(start = startInset, end = endInset, bottom = 16.dp)
                     ) {
                         SheetDragHandle(onDismiss = onDismiss)

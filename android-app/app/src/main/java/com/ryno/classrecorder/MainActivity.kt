@@ -14,6 +14,7 @@ import android.view.animation.DecelerateInterpolator
 import androidx.activity.ComponentActivity
 import androidx.core.animation.doOnEnd
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -48,17 +49,22 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.rememberGraphicsLayer
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.semantics.semantics
@@ -196,25 +202,61 @@ fun ClassRecorderApp(vm: MainViewModel = viewModel()) {
     val scope = rememberCoroutineScope()
     val rootBackdropLayer = rememberGraphicsLayer()
 
-    val pagerState = rememberPagerState(initialPage = 0, pageCount = { ROOT_TABS.size })
+    val savedTab by vm.selectedTab.collectAsStateWithLifecycle()
+    val pagerState = rememberPagerState(
+        initialPage = MainViewModel.clampTabIndex(savedTab, ROOT_TABS.size),
+        pageCount = { ROOT_TABS.size }
+    )
+    LaunchedEffect(pagerState) {
+        val target = MainViewModel.clampTabIndex(vm.selectedTab.value, ROOT_TABS.size)
+        if (pagerState.currentPage != target) {
+            pagerState.scrollToPage(target)
+        }
+        snapshotFlow { pagerState.currentPage }
+            .distinctUntilChanged()
+            .collect { page -> vm.selectTab(page) }
+    }
     val pageScrollVeils = remember { mutableStateMapOf(0 to 0f, 1 to 0f, 2 to 0f) }
 
-    var showSettings by remember { mutableStateOf(false) }
-    var activePlaybackId by remember { mutableStateOf<String?>(null) }
+    var showSettings by rememberSaveable { mutableStateOf(false) }
+    var activePlaybackId by rememberSaveable { mutableStateOf<String?>(null) }
     var lastPlaybackSnapshot by remember { mutableStateOf<RecordingRecord?>(null) }
 
     val playbackRecording = remember(activePlaybackId, ui.recordings) {
         activePlaybackId?.let { id -> ui.recordings.find { it.id == id } }
     }
-    LaunchedEffect(playbackRecording) {
+    LaunchedEffect(playbackRecording, ui.recordingsLoaded) {
         if (playbackRecording != null) {
             lastPlaybackSnapshot = playbackRecording
-        } else if (activePlaybackId != null) {
+        } else if (MainViewModel.shouldClearActivePlayback(
+                activePlaybackId = activePlaybackId,
+                resolvedRecordingPresent = false,
+                recordingsLoaded = ui.recordingsLoaded
+            )
+        ) {
             activePlaybackId = null
         }
     }
 
     val overlayOpen = playbackRecording != null || showSettings
+
+    // Registered before HorizontalPager and PushScreenOverlay so child BackHandlers
+    // (Library multi-select, ModalBottomSheet/AppSheet, and AppPage PredictiveBackHandler)
+    // always take priority over returning to the Recorder tab.
+    BackHandler(
+        enabled = MainViewModel.shouldInterceptRootBack(
+            currentTab = pagerState.currentPage,
+            overlayOpen = overlayOpen
+        )
+    ) {
+        vm.selectTab(MainViewModel.DEFAULT_TAB_INDEX)
+        scope.launch {
+            pagerState.animateScrollToPage(
+                page = MainViewModel.DEFAULT_TAB_INDEX,
+                animationSpec = DshMotion.quickTween(reduced)
+            )
+        }
+    }
 
     val permLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -279,9 +321,16 @@ fun ClassRecorderApp(vm: MainViewModel = viewModel()) {
         }
     }
 
+    val density = LocalDensity.current
     val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-    val chromeBarHeight = 56.dp
+    val minChromeBarHeight = 56.dp
+    var measuredChromeBarHeightPx by remember { mutableIntStateOf(0) }
+    val chromeBarHeight = if (measuredChromeBarHeightPx > 0) {
+        maxOf(minChromeBarHeight, with(density) { measuredChromeBarHeightPx.toDp() })
+    } else {
+        minChromeBarHeight
+    }
     val topReserved = statusTop + chromeBarHeight
 
     val currentVeilAlpha = pageScrollVeils[pagerState.currentPage] ?: 0f
@@ -330,6 +379,7 @@ fun ClassRecorderApp(vm: MainViewModel = viewModel()) {
                             onTogglePause = vm::togglePause,
                             onSelectCourseOverride = vm::selectCourseOverride,
                             onOpenSchedule = {
+                                vm.selectTab(1)
                                 scope.launch {
                                     pagerState.animateScrollToPage(1, animationSpec = DshMotion.standardTween(reduced))
                                 }
@@ -349,8 +399,12 @@ fun ClassRecorderApp(vm: MainViewModel = viewModel()) {
                             onRecordCourse = { course, slot ->
                                 if (hasMicPermission) {
                                     vm.startRecordingForCourse(course, slot)
+                                    vm.selectTab(MainViewModel.DEFAULT_TAB_INDEX)
                                     scope.launch {
-                                        pagerState.animateScrollToPage(0, animationSpec = DshMotion.standardTween(reduced))
+                                        pagerState.animateScrollToPage(
+                                            MainViewModel.DEFAULT_TAB_INDEX,
+                                            animationSpec = DshMotion.standardTween(reduced)
+                                        )
                                     }
                                 } else {
                                     requestPermissions()
@@ -381,64 +435,68 @@ fun ClassRecorderApp(vm: MainViewModel = viewModel()) {
 
                 BackdropVeil(
                     fromTop = true,
-                    solidHeight = statusTop,
+                    solidHeight = topReserved,
                     feather = 28.dp,
                     alpha = currentVeilAlpha,
                     modifier = Modifier.align(Alignment.TopCenter)
                 )
 
-                CompositionLocalProvider(LocalBackdropLayer provides rootBackdropLayer) {
-                    Row(
-                        modifier = Modifier
-                            .align(Alignment.TopCenter)
-                            .padding(top = statusTop)
-                            .fillMaxWidth()
-                            .defaultMinSize(minHeight = chromeBarHeight)
-                            .padding(
-                                start = AppSpace.floatInset + startInset,
-                                end = AppSpace.floatInset + endInset,
-                                top = 4.dp,
-                                bottom = 4.dp
-                            ),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        SegmentedPill(
-                            segments = ROOT_TABS,
-                            selected = pagerState.currentPage,
-                            onSelect = { targetPage ->
-                                scope.launch {
-                                    pagerState.animateScrollToPage(
-                                        page = targetPage,
-                                        animationSpec = DshMotion.quickTween(reduced)
-                                    )
-                                }
-                            },
-                            chromeGlass = true,
-                            pagerState = pagerState,
-                            modifier = Modifier.weight(1f)
-                        )
-
-                        Spacer(Modifier.width(8.dp))
-
-                        GlassIconButton(
-                            icon = DshIcons.Settings,
-                            contentDescription = when {
-                                ui.updateState.availableUpdate != null -> "Settings, update available"
-                                ui.mcpStatus.running -> "Settings, MCP server running"
-                                else -> "Settings"
-                            },
-                            onClick = {
-                                vm.refreshLanIp()
-                                showSettings = true
-                            },
-                            tier = GlassTier.Chrome,
-                            badgeTone = when {
-                                ui.updateState.availableUpdate != null -> StatusTone.Busy
-                                ui.mcpStatus.running -> StatusTone.Ok
-                                else -> null
-                            }
-                        )
+                Row(
+                    modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = statusTop)
+                    .fillMaxWidth()
+                    .defaultMinSize(minHeight = minChromeBarHeight)
+                    .onSizeChanged { sz ->
+                        if (sz.height > 0 && sz.height != measuredChromeBarHeightPx) {
+                            measuredChromeBarHeightPx = sz.height
+                        }
                     }
+                    .padding(
+                        start = AppSpace.floatInset + startInset,
+                        end = AppSpace.floatInset + endInset,
+                        top = 4.dp,
+                        bottom = 4.dp
+                    ),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    SegmentedPill(
+                        segments = ROOT_TABS,
+                        selected = pagerState.currentPage,
+                        onSelect = { targetPage ->
+                            vm.selectTab(targetPage)
+                            scope.launch {
+                                pagerState.animateScrollToPage(
+                                    page = targetPage,
+                                    animationSpec = DshMotion.quickTween(reduced)
+                                )
+                            }
+                        },
+                        chromeGlass = true,
+                        pagerState = pagerState,
+                        modifier = Modifier.weight(1f)
+                    )
+
+                    Spacer(Modifier.width(8.dp))
+
+                    GlassIconButton(
+                        icon = DshIcons.Settings,
+                        contentDescription = when {
+                            ui.updateState.availableUpdate != null -> "Settings, update available"
+                            ui.mcpStatus.running -> "Settings, MCP server running"
+                            else -> "Settings"
+                        },
+                        onClick = {
+                            vm.refreshLanIp()
+                            showSettings = true
+                        },
+                        tier = GlassTier.Chrome,
+                        badgeTone = when {
+                            ui.updateState.availableUpdate != null -> StatusTone.Busy
+                            ui.mcpStatus.running -> StatusTone.Ok
+                            else -> null
+                        }
+                    )
                 }
             }
 

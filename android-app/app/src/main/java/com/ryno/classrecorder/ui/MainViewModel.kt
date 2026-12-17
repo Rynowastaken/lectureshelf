@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
 import com.ryno.classrecorder.core.AppDefaults
 import com.ryno.classrecorder.core.AppRecordingBridge
@@ -35,6 +36,7 @@ import com.ryno.classrecorder.service.RecordingService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -75,6 +77,7 @@ data class MainUiState(
     val currentClass: CurrentClassMatch? = null,
     val selectedCourseOverride: CourseSlot? = null,
     val recordings: List<RecordingRecord> = emptyList(),
+    val recordingsLoaded: Boolean = false,
     val mcpStatus: McpStatus = McpStatus(false, AppDefaults.MCP_PORT, emptyList()),
     val lanIp: String = "127.0.0.1",
     val scheduleSourceInput: String = AppDefaults.SCHEDULE_URL,
@@ -90,7 +93,10 @@ data class MainUiState(
     val statusMessage: String? = null
 )
 
-class MainViewModel(application: Application) : AndroidViewModel(application) {
+class MainViewModel(
+    application: Application,
+    private val savedStateHandle: SavedStateHandle
+) : AndroidViewModel(application) {
 
     private val _ui = MutableStateFlow(
         run {
@@ -106,6 +112,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     )
     val ui = _ui.asStateFlow()
+
+    val selectedTab: StateFlow<Int> = savedStateHandle.getStateFlow(
+        KEY_SELECTED_TAB,
+        DEFAULT_TAB_INDEX
+    )
+
+    fun selectTab(index: Int) {
+        val clamped = clampTabIndex(index)
+        if (savedStateHandle.get<Int>(KEY_SELECTED_TAB) != clamped) {
+            savedStateHandle[KEY_SELECTED_TAB] = clamped
+        }
+    }
 
     val recorderState = RecordingService.state
 
@@ -250,6 +268,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     schedule = sched,
                     currentClass = cur,
                     recordings = recs,
+                    recordingsLoaded = prev.recordingsLoaded || recOk,
                     mcpStatus = mcp,
                     lanIp = ip,
                     filenameTemplate = savedTmpl.ifBlank { prev.filenameTemplate.ifBlank { AppDefaults.FILENAME_TEMPLATE } },
@@ -313,7 +332,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 } else prev.scheduleSourceInput,
                 currentClass = cur,
                 mcpStatus = mcp,
-                recordings = recs
+                recordings = recs,
+                recordingsLoaded = prev.recordingsLoaded || (versionChanged && recOk)
             )
             if (next == prev) prev else next
         }
@@ -961,7 +981,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     companion object {
+        const val DEFAULT_TAB_INDEX = 0
+        const val ROOT_TAB_COUNT = 3
+        const val KEY_SELECTED_TAB = "selected_tab"
         private const val MAX_FILENAME_TEMPLATE_LENGTH = 120
         private val SHARE_CODE_REGEX = Regex("^[A-Za-z0-9_-]{4,32}$")
+
+        fun clampTabIndex(index: Int, tabCount: Int = ROOT_TAB_COUNT): Int =
+            if (tabCount <= 0) DEFAULT_TAB_INDEX else index.coerceIn(0, tabCount - 1)
+
+        fun shouldInterceptRootBack(currentTab: Int, overlayOpen: Boolean): Boolean =
+            !overlayOpen && clampTabIndex(currentTab) != DEFAULT_TAB_INDEX
+
+        fun shouldClearActivePlayback(
+            activePlaybackId: String?,
+            resolvedRecordingPresent: Boolean,
+            recordingsLoaded: Boolean
+        ): Boolean = activePlaybackId != null && !resolvedRecordingPresent && recordingsLoaded
     }
 }
