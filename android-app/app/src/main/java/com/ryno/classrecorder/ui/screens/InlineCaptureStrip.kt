@@ -46,12 +46,14 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
-import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.stateDescription
@@ -62,6 +64,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -76,6 +80,8 @@ import com.ryno.classrecorder.ui.components.ListCardDivider
 import com.ryno.classrecorder.service.RecorderState
 import com.ryno.classrecorder.ui.components.DshConfirmSheet
 import com.ryno.classrecorder.ui.components.DshIcons
+import com.ryno.classrecorder.ui.components.DshPrimaryButton
+import com.ryno.classrecorder.ui.components.DshSecondaryButton
 import com.ryno.classrecorder.ui.components.GlassSurface
 import com.ryno.classrecorder.ui.theme.AppShape
 import com.ryno.classrecorder.ui.theme.ClassRecorderTheme
@@ -218,7 +224,7 @@ private fun CapturePanel(
     var micPicker by rememberSaveable { mutableStateOf(false) }
     var discard by rememberSaveable { mutableStateOf(false) }
     var markRequest by remember { mutableIntStateOf(0) }
-    var promptFocused by remember { mutableStateOf(false) }
+    var editingAt by rememberSaveable { mutableStateOf<Long?>(null) }
     var drafts by rememberSaveable(stateSaver = mapSaver(
         save = { value: Map<String, String> -> value },
         restore = { value -> value.mapValues { it.value as String } }
@@ -235,7 +241,7 @@ private fun CapturePanel(
         recorderState.filter { ownsCaptureSession(it, session.id) }
             .map { it.elapsedMs / 1000L }.distinctUntilChanged()
     }.collectAsStateWithLifecycle(initialValue = recorderState.value.elapsedMs / 1000L)
-    fun fold() { expanded = false; lastMark = null; promptFocused = false }
+    fun fold() { expanded = false; lastMark = null }
     fun toggle() {
         if (!owns()) return
         if (expanded) fold() else { expanded = true; lastMark = null }
@@ -252,19 +258,22 @@ private fun CapturePanel(
     fun updateDraft(at: Long, text: String) {
         if (owns()) drafts = drafts + (at.toString() to text.take(1_000))
     }
-    fun saveDraft(at: Long) {
-        if (!owns() || saving[at] == true) return
+    fun openDraft(at: Long) {
+        if (owns() && captureNoteEditable(marks, at, saving[at] == true)) editingAt = at
+    }
+    fun saveDraft(at: Long): Boolean {
+        if (!owns() || !captureNoteEditable(marks, at, saving[at] == true)) return false
         val text = drafts[at.toString()].orEmpty().trim()
         if (text.isBlank()) {
             if (lastMark == at) lastMark = null
-            return
+            return true
         }
-        if (marks.none { it.first == at && it.second.isBlank() }) return
         saving[at] = true
         onAddMark(session.id, at, text)
         // Keep the draft until the database actually confirms it. If a
         // write is delayed or fails, the user can retry without losing text.
         scope.launch { delay(4_000L); saving.remove(at) }
+        return true
     }
     LaunchedEffect(marks) {
         val done = marks.filter { it.second.isNotBlank() }.map { it.first }
@@ -273,19 +282,24 @@ private fun CapturePanel(
             drafts = drafts - done.map(Long::toString).toSet()
             done.forEach { saving.remove(it) }
             if (lastMark in done) lastMark = null
+            if (editingAt in done) editingAt = null
         }
     }
-    LaunchedEffect(lastMark, markRequest, expanded) {
+    LaunchedEffect(lastMark, markRequest, expanded, editingAt) {
         val at = lastMark ?: return@LaunchedEffect
-        if (!expanded) {
+        if (!expanded && editingAt != at) {
             delay(6_000L)
-            if (!promptFocused && drafts[at.toString()].isNullOrBlank()) lastMark = null
+            if (drafts[at.toString()].isNullOrBlank()) lastMark = null
         }
+    }
+    LaunchedEffect(editingAt, marks) {
+        val at = editingAt
+        if (at != null && !captureNoteEditable(marks, at, saving[at] == true)) editingAt = null
     }
     LaunchedEffect(interactive) {
-        if (!interactive) { coursePicker = false; micPicker = false; discard = false }
+        if (!interactive) { coursePicker = false; micPicker = false; discard = false; editingAt = null }
     }
-    BackHandler(enabled = interactive && expanded && !coursePicker && !micPicker && !discard) { fold() }
+    BackHandler(enabled = interactive && expanded && !coursePicker && !micPicker && !discard && editingAt == null) { fold() }
 
     GlassSurface(
         modifier = modifier.fillMaxWidth().then(
@@ -303,7 +317,7 @@ private fun CapturePanel(
                 ExpandedCaptureBody(
                     session, wave, rows,
                     drafts = drafts, saving = saving, interactive = interactive && expanded,
-                    onDraftChanged = ::updateDraft, onSaveDraft = ::saveDraft,
+                    onOpenDraft = ::openDraft, onSaveDraft = { saveDraft(it) },
                     onChooseCourse = { if (owns()) coursePicker = true },
                     onChooseMic = { if (owns()) micPicker = true },
                     onDiscard = { if (owns()) discard = true }, onCollapse = ::fold
@@ -320,18 +334,36 @@ private fun CapturePanel(
             )
             if (!expanded) lastMark?.let { at ->
                 val persisted = marks.any { it.first == at && it.second.isBlank() }
-                CaptureInlineNote(
+                CaptureNotePrompt(
                     at = at, value = drafts[at.toString()].orEmpty(),
                     compact = true, enabled = interactive && persisted && saving[at] != true,
                     pending = saving[at] == true || !persisted,
-                    onChange = { updateDraft(at, it) }, onSave = { saveDraft(at) },
-                    onFocus = { promptFocused = it },
+                    onOpen = { openDraft(at) }, onSave = { saveDraft(at) },
                     modifier = Modifier.padding(start = 16.dp, end = 8.dp, bottom = 10.dp)
                 )
             }
         }
     }
 
+    // The floating recorder stays in place while a dedicated IME-safe composer
+    // edits its timestamp. No keyboard insets or focus can displace the dock.
+    if (interactive) editingAt?.let { at ->
+        if (captureNoteEditable(marks, at, saving[at] == true)) key(at) {
+            val beforeEdit = rememberSaveable { drafts[at.toString()].orEmpty() }
+            CaptureNoteComposer(
+                at = at, value = drafts[at.toString()].orEmpty(),
+                onChange = { updateDraft(at, it) },
+                onSave = { if (saveDraft(at)) editingAt = null },
+                onCancel = {
+                    updateDraft(at, beforeEdit)
+                    editingAt = null
+                },
+                // System Back dismisses the keyboard first; if the composer is
+                // dismissed afterwards keep the unsaved draft on its timestamp.
+                onDismiss = { editingAt = null }
+            )
+        }
+    }
     if (interactive && micPicker) microphoneSheet(session.id, session.mic) { micPicker = false }
     if (interactive && coursePicker) {
         val options = remember(schedule) { captureCourseOptions(schedule) }
@@ -353,6 +385,10 @@ private fun CapturePanel(
         )
     }
 }
+
+/** Only an existing, unsaved marker in this take can accept a new caption. */
+internal fun captureNoteEditable(marks: List<Pair<Long, String>>, at: Long, pending: Boolean): Boolean =
+    !pending && marks.any { it.first == at && it.second.isBlank() }
 
 internal data class CaptureTimestampRow(val key: String, val position: Long, val caption: String)
 
@@ -389,7 +425,7 @@ private fun ExpandedCaptureBody(
     drafts: Map<String, String>,
     saving: Map<Long, Boolean>,
     interactive: Boolean,
-    onDraftChanged: (Long, String) -> Unit,
+    onOpenDraft: (Long) -> Unit,
     onSaveDraft: (Long) -> Unit,
     onChooseCourse: () -> Unit,
     onChooseMic: () -> Unit,
@@ -513,11 +549,11 @@ private fun ExpandedCaptureBody(
         } else {
             LazyColumn(Modifier.fillMaxWidth().padding(end = 6.dp).heightIn(max = 150.dp)) {
                 items(rows, key = { it.key }) { mark ->
-                    if (mark.caption.isBlank()) CaptureInlineNote(
+                    if (mark.caption.isBlank()) CaptureNotePrompt(
                         mark.position, drafts[mark.position.toString()].orEmpty(),
                         compact = false, enabled = interactive && saving[mark.position] != true,
                         pending = saving[mark.position] == true,
-                        onChange = { onDraftChanged(mark.position, it) }, onSave = { onSaveDraft(mark.position) }
+                        onOpen = { onOpenDraft(mark.position) }, onSave = { onSaveDraft(mark.position) }
                     ) else Row(Modifier.fillMaxWidth().heightIn(min = 48.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -546,44 +582,150 @@ private fun CaptureTimestampChip(position: Long) {
     }
 }
 
+/**
+ * The rest-state note still looks like Claude's inline timestamp notebook.
+ * Focusing a text field in the edge-to-edge floating dock lets the keyboard
+ * cover it on Android; move only actual editing into the composer window.
+ */
 @Composable
-private fun CaptureInlineNote(
+private fun CaptureNotePrompt(
     at: Long, value: String, compact: Boolean, enabled: Boolean, pending: Boolean,
-    onChange: (String) -> Unit, onSave: () -> Unit, modifier: Modifier = Modifier,
-    onFocus: (Boolean) -> Unit = {}
+    onOpen: () -> Unit, onSave: () -> Unit, modifier: Modifier = Modifier
 ) {
     val scheme = MaterialTheme.colorScheme
-    val keyboard = LocalSoftwareKeyboardController.current
     Row(modifier.fillMaxWidth().heightIn(min = 48.dp),
         horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
         CaptureTimestampChip(at)
         Column(Modifier.weight(1f)) {
-            BasicTextField(
-                value = value, onValueChange = onChange, enabled = enabled,
-                singleLine = true, textStyle = MaterialTheme.typography.bodyMedium.copy(
-                    color = scheme.onSurface, fontSize = 15.sp),
-                cursorBrush = SolidColor(scheme.primary),
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                keyboardActions = KeyboardActions(onDone = { onSave(); keyboard?.hide() }),
-                modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp)
-                    .then(if (compact) Modifier.clip(RoundedCornerShape(12.dp))
-                        .background(scheme.surfaceContainerHigh) else Modifier)
-                    .onFocusChanged { onFocus(it.isFocused) }
-                    .semantics { contentDescription = "Note at " + UiFormatters.formatDuration(at) },
-                decorationBox = { field ->
-                    Box(Modifier.fillMaxWidth().padding(horizontal = if (compact) 14.dp else 0.dp, vertical = 9.dp),
-                        contentAlignment = Alignment.CenterStart) {
-                        if (value.isEmpty()) Text(if (pending) "Adding timestamp…" else "Add a note…",
-                            style = MaterialTheme.typography.bodyMedium.copy(fontSize = 15.sp),
-                            color = scheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        field()
-                    }
-                }
-            )
+            Box(Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .then(if (compact) Modifier.background(scheme.surfaceContainerHigh) else Modifier)
+                .clickable(enabled = enabled, role = Role.Button, onClickLabel = "Edit note", onClick = onOpen)
+                .semantics { contentDescription = "Note at " + UiFormatters.formatDuration(at) }
+                .padding(horizontal = if (compact) 14.dp else 0.dp, vertical = 9.dp),
+                contentAlignment = Alignment.CenterStart) {
+                Text(value.ifEmpty { if (pending) "Adding timestamp…" else "Add a note…" },
+                    style = MaterialTheme.typography.bodyMedium.copy(fontSize = 15.sp),
+                    color = if (value.isEmpty()) scheme.onSurfaceVariant else scheme.onSurface,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
             if (!compact) HorizontalDivider(color = scheme.outlineVariant, thickness = .5.dp)
         }
         if (compact || value.isNotBlank()) CaptureAction(DshIcons.Check, "Done",
-            { onSave(); keyboard?.hide() }, enabled = enabled)
+            onSave, enabled = enabled)
+    }
+}
+
+internal data class CaptureComposerLayout(
+    val compact: Boolean, val showHeader: Boolean, val sideBySide: Boolean, val scrollWholeCard: Boolean
+)
+
+/** Adapt to the actual safe viewport, never a guessed keyboard height. */
+internal fun captureComposerLayout(heightDp: Float, widthDp: Float, fontScale: Float): CaptureComposerLayout {
+    val scale = fontScale.coerceIn(1f, 1.5f)
+    val shallow = heightDp < 148f * scale
+    val sideBySide = shallow && widthDp >= 430f * scale
+    return CaptureComposerLayout(compact = heightDp < 200f * scale,
+        showHeader = !shallow, sideBySide = sideBySide,
+        scrollWholeCard = !sideBySide && heightDp < 110f * scale)
+}
+
+/**
+ * IME-safe, session-local note editor. The platform dialog owns keyboard focus
+ * while the recorder, waveform, timeline and transport retain their normal
+ * bounds behind it. The independent layout reserves the *union* of safe drawing
+ * and keyboard insets; the footer remains outside the scrollable edit area.
+ */
+@Composable
+private fun CaptureNoteComposer(
+    at: Long, value: String, onChange: (String) -> Unit,
+    onSave: () -> Unit, onCancel: () -> Unit, onDismiss: () -> Unit
+) {
+    val scheme = MaterialTheme.colorScheme
+    val keyboard = LocalSoftwareKeyboardController.current
+    Dialog(onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false, dismissOnClickOutside = false)) {
+        val focusRequester = remember { FocusRequester() }
+        val editorKeyboard = LocalSoftwareKeyboardController.current ?: keyboard
+        LaunchedEffect(focusRequester) {
+            withFrameNanos { }
+            focusRequester.requestFocus()
+            withFrameNanos { }
+            editorKeyboard?.show()
+        }
+        BoxWithConstraints(Modifier.fillMaxSize()
+            .windowInsetsPadding(WindowInsets.safeDrawing.union(WindowInsets.ime))
+            .padding(horizontal = 14.dp, vertical = 8.dp),
+            contentAlignment = Alignment.BottomCenter) {
+            val layout = captureComposerLayout(maxHeight.value, maxWidth.value, LocalDensity.current.fontScale)
+            val padding = if (layout.compact) 8.dp else 16.dp
+            val gap = if (layout.compact) 6.dp else 12.dp
+            GlassSurface(Modifier.widthIn(max = if (layout.sideBySide) 720.dp else 560.dp).fillMaxWidth(),
+                tier = GlassTier.Sheet, shape = RoundedCornerShape(24.dp),
+                contentPadding = PaddingValues(padding)) {
+                @Composable fun EditorContent(modifier: Modifier = Modifier) {
+                    Column(modifier.fillMaxWidth().then(if (layout.scrollWholeCard) Modifier else Modifier.verticalScroll(rememberScrollState())),
+                        verticalArrangement = Arrangement.spacedBy(gap)) {
+                        if (layout.showHeader) Row(verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            CaptureTimestampChip(at)
+                            Text("Timestamped note", style = MaterialTheme.typography.titleMedium,
+                                modifier = Modifier.weight(1f).semantics { heading() })
+                        }
+                        BasicTextField(
+                            value = value, onValueChange = onChange, singleLine = false,
+                            minLines = if (layout.compact) 1 else 2, maxLines = if (layout.compact) 2 else 4,
+                            textStyle = MaterialTheme.typography.bodyLarge.copy(color = scheme.onSurface),
+                            cursorBrush = SolidColor(scheme.primary),
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                            keyboardActions = KeyboardActions(onDone = {
+                                if (value.isNotBlank()) { editorKeyboard?.hide(); onSave() }
+                            }),
+                            modifier = Modifier.fillMaxWidth().focusRequester(focusRequester)
+                                .semantics { contentDescription = "Note at " + UiFormatters.formatDuration(at) },
+                            decorationBox = { field ->
+                                Box(Modifier.fillMaxWidth().clip(AppShape.radiusMd)
+                                    .background(scheme.onSurface.copy(alpha = if (ClassRecorderTheme.surfaces.darkTheme) .08f else .055f))
+                                    .padding(if (layout.compact) 6.dp else 12.dp)) {
+                                    if (value.isEmpty()) Text(if (layout.showHeader) "Add a note…" else "Note at " + UiFormatters.formatDuration(at),
+                                        style = MaterialTheme.typography.bodyLarge, color = scheme.onSurfaceVariant)
+                                    field()
+                                }
+                            }
+                        )
+                    }
+                }
+                @Composable fun Footer(modifier: Modifier = Modifier) {
+                    Row(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        DshSecondaryButton("Cancel", onClick = { editorKeyboard?.hide(); onCancel() },
+                            modifier = Modifier.weight(1f), labelMaxLines = 2)
+                        DshPrimaryButton("Save note", onClick = { editorKeyboard?.hide(); onSave() },
+                            enabled = value.isNotBlank(), modifier = Modifier.weight(1f), labelMaxLines = 2)
+                    }
+                }
+                when {
+                    // Short/wide windows (landscape, split-screen) keep actions
+                    // beside the field rather than sacrificing all edit height.
+                    layout.sideBySide -> Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(gap)) {
+                        EditorContent(Modifier.weight(1f))
+                        Footer(Modifier.weight(1f))
+                    }
+                    // In an exceptionally shallow narrow viewport, one scrolling
+                    // card is safer than allocating the editor zero height.
+                    layout.scrollWholeCard -> Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(gap)) {
+                        EditorContent()
+                        Footer()
+                    }
+                    else -> Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(gap)) {
+                        EditorContent(Modifier.weight(1f, fill = false))
+                        Footer()
+                    }
+                }
+            }
+        }
     }
 }
 
