@@ -1,7 +1,8 @@
 package com.ryno.classrecorder.ui.components
 
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.foundation.MutatePriority
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -36,7 +37,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -44,7 +44,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.input.pointer.util.VelocityTracker
+import android.os.SystemClock
+import com.ryno.classrecorder.ui.theme.AppShape
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -75,7 +80,7 @@ data class PillSegment<T>(
 )
 
 /**
- * Capsule segmented control ported from DSH Go's segmented_pill.dart.
+ * Mist track: rectangular choices, individually accessible tabs and one sliding selection.
  */
 @Composable
 fun <T> SegmentedPill(
@@ -96,14 +101,11 @@ fun <T> SegmentedPill(
     val selectedIndex = segments.indexOfFirst { it.value == selected }.coerceAtLeast(0)
     val lastIndex = segments.lastIndex.toFloat()
     var dragIndex by remember { mutableStateOf<Float?>(null) }
-    val animatedIndex = if (pagerState == null) {
-        val animation = remember { Animatable(selectedIndex.toFloat()) }
-        val dragging = dragIndex != null
-        LaunchedEffect(selectedIndex, dragging, reduced) {
-            if (!dragging) animation.animateTo(selectedIndex.toFloat(), DshMotion.thumbSpring(reduced))
-        }
-        animation
-    } else null
+    val animatedIndex by animateFloatAsState(
+        targetValue = dragIndex ?: selectedIndex.toFloat(),
+        animationSpec = if (dragIndex != null || reduced) snap() else DshMotion.thumbSpring(),
+        label = "Segment highlight"
+    )
     val activeSlot = dragIndex?.roundToInt() ?: selectedIndex
     val reverseDrag = LocalLayoutDirection.current == LayoutDirection.Rtl
 
@@ -115,18 +117,20 @@ fun <T> SegmentedPill(
     }
 
     val scaledMinHeight = with(density) {
-        val textPx = 13.5.sp.toPx() * 1.35f
-        maxOf(48.dp, textPx.toDp() + 18.dp)
+        val textPx = 15.sp.toPx() * 1.35f
+        maxOf(52.dp, textPx.toDp() + 18.dp)
     }
 
-    val inset = 3.dp
+    val inset = 4.dp
     val isDark = surfaces.darkTheme
     val trackFill = when {
         chromeGlass -> Color.Transparent
         isDark -> Color.White.copy(alpha = 0.07f)
-        else -> scheme.onSurface.copy(alpha = 0.06f)
+        else -> scheme.onSurface.copy(alpha = 0.065f)
     }
-    val thumbFill = if (isDark) Color.White.copy(alpha = 0.20f) else Color.White
+    val thumbFill = if (isDark) androidx.compose.ui.graphics.lerp(Color(0xff595d67), scheme.primary, 0.14f) else Color.White
+    val latestSelect by rememberUpdatedState(::select)
+    val latestSelected by rememberUpdatedState(selectedIndex)
 
     val body: @Composable () -> Unit = {
         BoxWithConstraints(
@@ -136,7 +140,7 @@ fun <T> SegmentedPill(
                 .then(
                     if (!chromeGlass) {
                         Modifier
-                            .clip(CircleShape)
+                            .clip(AppShape.radiusMd)
                             .background(trackFill)
                     } else Modifier
                 )
@@ -178,21 +182,15 @@ fun <T> SegmentedPill(
                     }
                 }
             } else {
-                rememberDraggableState { delta ->
-                    val previousIndex = dragIndex ?: selectedIndex.toFloat()
-                    val nextIndex = (previousIndex + delta / stepPx).coerceIn(0f, lastIndex)
-                    if (previousIndex.roundToInt() != nextIndex.roundToInt()) {
-                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    }
-                    dragIndex = nextIndex
-                }
+                // The pager needs an actual scroll mutation; standalone choices use freeScrub below.
+                rememberDraggableState { }
             }
             val textMeasurer = rememberTextMeasurer()
             val baseLabelStyle = MaterialTheme.typography.labelLarge
             val maxLabelPx = with(density) { (segmentWidth - 10.dp).toPx().coerceAtLeast(16f) }
 
             val fittedFontSp = remember(segments, maxLabelPx, density.fontScale, density.density) {
-                var candidate = 13.5f
+                var candidate = 15f
                 while (candidate > 10.0f) {
                     val fitsAll = segments.all { seg ->
                         val res = textMeasurer.measure(
@@ -218,7 +216,7 @@ fun <T> SegmentedPill(
                         val index = if (pagerState != null) {
                             pagerState.currentPage + pagerState.currentPageOffsetFraction
                         } else {
-                            dragIndex ?: animatedIndex?.value ?: selectedIndex.toFloat()
+                            dragIndex ?: animatedIndex
                         }
                         IntOffset(
                             x = insetPx + (index.coerceIn(0f, lastIndex) * stepPx).roundToInt(),
@@ -227,39 +225,65 @@ fun <T> SegmentedPill(
                     }
                     .width(segmentWidth)
                     .height((scaledMinHeight - inset * 2).coerceAtLeast(0.dp))
-                    .then(
-                        if (!isDark) Modifier.shadow(2.dp, CircleShape, clip = false)
-                        else Modifier
-                    )
-                    .clip(CircleShape)
+                    .clip(AppShape.radiusSm)
                     .background(thumbFill)
             )
 
+            val freeScrub = if (pagerState == null && count > 1) {
+                Modifier.pointerInput(segments, stepPx, reverseDrag, insetPx) {
+                    val velocity = VelocityTracker()
+                    var lastMove = 0L
+                    // Grab the active pane anywhere within it. Starting elsewhere picks up the
+                    // pane under the finger. Vertical movement remains available to the page.
+                    try {
+                        detectHorizontalDragGestures(
+                            onDragStart = { point ->
+                                velocity.resetTracking()
+                                lastMove = 0L
+                                dragIndex = MistTrack.start(point.x, size.width.toFloat(), insetPx.toFloat(),
+                                    stepPx, latestSelected, segments.lastIndex, reverseDrag)
+                            },
+                            onDragCancel = { dragIndex = null },
+                            onDragEnd = {
+                                val end = dragIndex
+                                if (end != null) {
+                                    val target = MistTrack.release(end, velocity.calculateVelocity().x,
+                                        SystemClock.uptimeMillis() - lastMove, stepPx, segments.lastIndex, reverseDrag)
+                                    // Commit before accepting another gesture, not from a coroutine
+                                    // which could clear a new drag or override a subsequent tap.
+                                    dragIndex = null
+                                    latestSelect(segments[target].value)
+                                }
+                            },
+                            onHorizontalDrag = { change, dx ->
+                                change.consume()
+                                val before = dragIndex ?: latestSelected.toFloat()
+                                lastMove = change.uptimeMillis
+                                velocity.addPosition(lastMove, change.position)
+                                val next = MistTrack.move(before, dx, stepPx, segments.lastIndex, reverseDrag)
+                                if (before.roundToInt() != next.roundToInt())
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                dragIndex = next
+                            }
+                        )
+                    } finally { dragIndex = null }
+                }
+            } else Modifier
             Row(
                 modifier = Modifier
                     .fillMaxSize()
+                    .then(freeScrub)
                     .draggable(
                         state = dragState,
                         orientation = Orientation.Horizontal,
-                        enabled = count > 1,
+                        enabled = count > 1 && pagerState != null,
                         reverseDirection = reverseDrag,
-                        onDragStarted = {
-                            if (animatedIndex != null) {
-                                dragIndex = animatedIndex.value.coerceIn(0f, lastIndex)
-                            }
-                        },
                         onDragStopped = {
                             if (pagerState != null) {
                                 pagerState.animateScrollToPage(
                                     page = pagerState.currentPage,
                                     animationSpec = DshMotion.quickTween(reduced)
                                 )
-                            } else if (animatedIndex != null) {
-                                dragIndex?.let { index ->
-                                    animatedIndex.snapTo(index)
-                                    select(segments[index.roundToInt()].value)
-                                    dragIndex = null
-                                }
                             }
                         }
                     )
@@ -278,7 +302,7 @@ fun <T> SegmentedPill(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxHeight()
-                            .clip(CircleShape)
+                            .clip(AppShape.radiusSm)
                             .selectable(
                                 selected = index == selectedIndex,
                                 role = Role.Tab,
@@ -308,7 +332,7 @@ fun <T> SegmentedPill(
         GlassSurface(
             modifier = modifier,
             tier = GlassTier.Chrome,
-            stadium = true
+            shape = AppShape.radiusMd
         ) {
             body()
         }
@@ -356,7 +380,7 @@ fun CapsuleChoiceChip(
     Box(
         modifier = modifier
             .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-            .clip(CircleShape)
+            .clip(AppShape.radiusSm)
             .selectable(
                 selected = selected,
                 role = Role.RadioButton,
@@ -367,7 +391,7 @@ fun CapsuleChoiceChip(
         Row(
             modifier = Modifier
                 .defaultMinSize(minHeight = 34.dp)
-                .clip(CircleShape)
+                .clip(AppShape.radiusSm)
                 .background(bg)
                 .padding(horizontal = 13.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -396,7 +420,7 @@ fun CapsuleChoiceChip(
 }
 
 /**
- * Borderless stadium search field ported from DSH Go's search_capsule.dart.
+ * Borderless rounded search field.
  */
 @Composable
 fun SearchCapsule(
@@ -417,10 +441,10 @@ fun SearchCapsule(
 
     Row(
         modifier = modifier
-            .defaultMinSize(minHeight = 48.dp)
-            .clip(CircleShape)
+            .defaultMinSize(minHeight = 52.dp)
+            .clip(AppShape.radiusMd)
             .background(fill)
-            .padding(start = 14.dp, end = 4.dp),
+            .padding(start = 16.dp, end = 4.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Icon(
@@ -439,7 +463,7 @@ fun SearchCapsule(
             if (query.isEmpty()) {
                 Text(
                     text = hint,
-                    style = MaterialTheme.typography.bodyMedium,
+                    style = MaterialTheme.typography.bodyMedium.copy(fontSize = 15.sp),
                     color = dsh.textTertiary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
@@ -449,7 +473,7 @@ fun SearchCapsule(
                 value = query,
                 onValueChange = onQueryChange,
                 singleLine = true,
-                textStyle = MaterialTheme.typography.bodyMedium.copy(color = scheme.onSurface),
+                textStyle = MaterialTheme.typography.bodyMedium.copy(fontSize = 15.sp, color = scheme.onSurface),
                 cursorBrush = SolidColor(scheme.primary),
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                 keyboardActions = KeyboardActions(onSearch = { focusManager.clearFocus() }),

@@ -38,7 +38,7 @@ Unlike generic voice-memo apps that dump untitled timestamps into a flat list, L
 ## Evidence on Hand
 
 - Reference DSH Go design sources in `/home/ryno/project/dsh-Go-ref/` (`dsh_palette.dart`, `dsh_surfaces.dart`, `glass.dart`, `glass_pill.dart`, `dsh_typography.dart`, `dsh_shapes.dart`) and live reference screenshot `android-app/ui-shots/dsh-ref1.png`.
-- Real NUTC timetable share source (`https://uni-campus-app.pages.dev/s/qVaaFS5A`) with Traditional Chinese course names, room numbers, and instructors.
+- Example timetable share source (synthetic code) (`https://uni-campus-app.pages.dev/s/DEMO1234`) with Traditional Chinese course names, room numbers, and instructors.
 - Existing architecture spec in `docs/superpowers/specs/2026-11-13-class-recorder-design.md`.
 
 ## Product Principles

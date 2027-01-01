@@ -45,7 +45,7 @@
 
 - [ ] **Step 2: Write failing unit tests in `rust-core/src/schedule.rs`**
   Add `#[cfg(test)] mod tests` testing:
-  - `test_resolve_uni_campus_share_url`: `"https://uni-campus-app.pages.dev/s/qVaaFS5A"` -> `"https://kewutong.cloud-service.win/api/v2/share/qVaaFS5A"` and raw code `"qVaaFS5A"` -> same URL.
+  - `test_resolve_uni_campus_share_url`: `"https://uni-campus-app.pages.dev/s/DEMO1234"` -> `"https://kewutong.cloud-service.win/api/v2/share/DEMO1234"` and raw code `"DEMO1234"` -> same URL.
   - `test_parse_kewutong_schedule`: parses sample `{"status":"ok","schoolName":"國立臺中科技大學","data":[{"slot":"1","time":"08:10~09:00","days":[{},{"name":"體育","teacher":"李俊杰","room":"0000","color":"#FFD600"},{},{},{},{},{}]}]}` into `UnifiedSchedule`.
   - `test_parse_eportal_schedule`: parses `Personal-NUTC-Eportal` style `{ "schoolName": "NUTC", "slots": [...] }` or bare array `[...]`.
   - `test_match_current_class_active_and_grace`: Tuesday `08:30` matches `"體育"` as `MatchKind::Active`; Tuesday `07:58` (12 min before `08:10`) matches `"體育"` as `MatchKind::Upcoming`; Sunday `23:00` returns `None`.
@@ -264,7 +264,7 @@
   Current Class Material 3 card (auto-detected or manual override via `ModalBottomSheet`), live waveform bars driven by `amplitude`, elapsed timer, `LargeFloatingActionButton` for Record/Stop + Pause button, and clickable MCP status chip.
 
 - [ ] **Step 2: Implement `ScheduleScreen.kt`**
-  Today / Weekly NUTC schedule view with course color indicators, tap-to-record-for-class action, and **Schedule Sources** sheet supporting `uni-campus-app` share URL/code (defaulting to `https://uni-campus-app.pages.dev/s/qVaaFS5A`) and `Personal-NUTC-Eportal` URL/JSON.
+  Today / Weekly NUTC schedule view with course color indicators, tap-to-record-for-class action, and **Schedule Sources** sheet supporting `uni-campus-app` share URL/code (defaulting to `https://uni-campus-app.pages.dev/s/DEMO1234`) and `Personal-NUTC-Eportal` URL/JSON.
 
 - [ ] **Step 3: Implement `LibraryScreen.kt` and `MainActivity.kt`**
   Course-grouped recordings list, inline `MediaPlayer` playback, Recording Detail & Agent Notes bottom sheet, and **MCP Connect** sheet (Start/Stop toggle, port `8765`, LAN URL, copyable `adb forward tcp:8765 tcp:8765` command). Wire 3-tab Material 3 `NavigationBar` and runtime `RECORD_AUDIO` permission launcher in `MainActivity.kt`.
@@ -289,7 +289,7 @@
 
 - [ ] **Step 2: Forward MCP port and test live MCP endpoints from laptop**
   Run: `adb -s 28221FDH2001LB forward tcp:8765 tcp:8765`
-  Verify `GET http://127.0.0.1:8765/health`, `POST /mcp` (`initialize`, `tools/list`, `sync_schedule` with `qVaaFS5A`, `get_schedule`, `start_recording`, `stop_recording`, `list_recordings`, `update_recording_notes`).
+  Verify `GET http://127.0.0.1:8765/health`, `POST /mcp` (`initialize`, `tools/list`, `sync_schedule` with `DEMO1234`, `get_schedule`, `start_recording`, `stop_recording`, `list_recordings`, `update_recording_notes`).
 
 - [ ] **Step 3: Capture screenshot/logcat evidence and verify no crashes**
   Confirm `adb logcat` has no fatal exceptions and UI renders cleanly on Pixel 7.

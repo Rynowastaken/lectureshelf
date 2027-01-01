@@ -16,7 +16,7 @@ Build a Material Design 3 Android audio recorder tailored for university classes
 
 ### 2.1 `rust-core/` (Rust `cdylib` + host unit-testable library)
 - **`schedule` module:**
-  - Parses `uni-campus-app` share URLs/codes (`https://uni-campus-app.pages.dev/s/qVaaFS5A` -> `https://kewutong.cloud-service.win/api/v2/share/qVaaFS5A`).
+  - Parses `uni-campus-app` share URLs/codes (`https://uni-campus-app.pages.dev/s/DEMO1234` -> `https://kewutong.cloud-service.win/api/v2/share/DEMO1234`).
   - Parses `Personal-NUTC-Eportal` schedule JSON (array of `{ slot, time, days }` or `{ schedule: { slots: ... } }` / `CLASS_SCHEDULE_TIME_SLOTS` format).
   - Normalizes into `UnifiedSchedule { school_name, source_url, synced_at, slots: Vec<TimeSlotRow> }` where each `days[0..6]` maps Monday–Sunday to `Option<CourseSlot { name, teacher, room, color }>`.
   - `match_current_class(schedule, local_datetime, grace_minutes = 15)` returns `CurrentClassMatch` (`active` or `upcoming`) or `None`.
@@ -61,7 +61,7 @@ Build a Material Design 3 Android audio recorder tailored for university classes
 - **Theme:** Material 3 (`MaterialTheme` with `dynamicDarkColorScheme` / `dynamicLightColorScheme` on Android 12+, fallback tonal palette).
 - **Screens (Bottom `NavigationBar`):**
   1. **Record:** Active/upcoming class banner (auto-detected from schedule, with "Change Class" bottom sheet), live timer & audio level visualizer, Material 3 `LargeFloatingActionButton` (Record/Stop) + Pause/Resume button, MCP server status pill.
-  2. **Schedule:** Today / Weekly view of NUTC classes with course color accents, tap class to filter/start recording, top-bar action to open **Schedule Sources** sheet (`uni-campus-app` link/code + `Personal-NUTC-Eportal` URL/JSON import, pre-filled with `https://uni-campus-app.pages.dev/s/qVaaFS5A` as default/example).
+  2. **Schedule:** Today / Weekly view of NUTC classes with course color accents, tap class to filter/start recording, top-bar action to open **Schedule Sources** sheet (`uni-campus-app` link/code + `Personal-NUTC-Eportal` URL/JSON import, pre-filled with `https://uni-campus-app.pages.dev/s/DEMO1234` as default/example).
   3. **Library:** Course-grouped folders & recording cards, inline audio player (`MediaPlayer`), recording detail sheet showing metadata + agent-written notes/tags (editable by user too), and **MCP Server** sheet (Start/Stop toggle, port, LAN IP URL, `adb forward tcp:8765 tcp:8765` copyable command).
 - **Foreground Service (`RecordingService`):**
   - `android:foregroundServiceType="microphone"` with notification channel and Stop/Pause notification actions.
@@ -73,6 +73,6 @@ Build a Material Design 3 Android audio recorder tailored for university classes
 - Port binding failures on MCP startup report the bind error cleanly to UI without crashing the app.
 
 ## 4. Verification Plan
-1. `cargo test` in `rust-core/` covering schedule parsing (`qVaaFS5A` & Eportal formats), time-slot matching, path sanitization, SQLite operations, and MCP JSON-RPC handlers.
+1. `cargo test` in `rust-core/` covering schedule parsing (`DEMO1234` & Eportal formats), time-slot matching, path sanitization, SQLite operations, and MCP JSON-RPC handlers.
 2. Cross-compile `libclass_recorder_core.so` (`aarch64-linux-android`) using Android NDK, build APK with Gradle, install on connected Pixel 7 (`28221FDH2001LB`).
-3. Verify on-device: launch app, grant mic permission, sync `qVaaFS5A` schedule, record a sample clip, and verify live MCP calls from laptop via `adb forward tcp:8765 tcp:8765` (`initialize`, `tools/list`, `get_schedule`, `list_recordings`, `update_recording_notes`).
+3. Verify on-device: launch app, grant mic permission, sync `DEMO1234` schedule, record a sample clip, and verify live MCP calls from laptop via `adb forward tcp:8765 tcp:8765` (`initialize`, `tools/list`, `get_schedule`, `list_recordings`, `update_recording_notes`).

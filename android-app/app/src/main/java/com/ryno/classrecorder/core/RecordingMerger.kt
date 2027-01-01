@@ -4,6 +4,7 @@ import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMuxer
+import com.ryno.classrecorder.ui.screens.CaptureMarks
 import java.io.File
 import java.io.IOException
 import java.nio.ByteBuffer
@@ -17,9 +18,28 @@ object RecordingMerger {
     fun defaultOrder(records: List<RecordingRecord>): List<RecordingRecord> =
         records.sortedBy { it.startedAt }
 
-    fun mergeNotes(records: List<RecordingRecord>): String =
-        records.mapNotNull { it.notes.trim().takeIf(String::isNotEmpty) }
-            .joinToString("\n\n")
+    fun mergeNotes(records: List<RecordingRecord>, offsetsMs: List<Long> = List(records.size) { 0L }): String {
+        require(records.size == offsetsMs.size)
+        return records.mapIndexedNotNull { index, rec ->
+            val offset = offsetsMs[index].coerceAtLeast(0L)
+            val text = if (offset == 0L) rec.notes else rec.notes.lineSequence().joinToString("\n") { line ->
+                val mark = CaptureMarks.parseLine(line)
+                if (mark == null || mark.first > Long.MAX_VALUE - offset) line
+                else CaptureMarks.formatLine(mark.first + offset, mark.second)
+            }
+            text.trim().takeIf(String::isNotEmpty)
+        }.joinToString("\n\n")
+    }
+
+    /** A failed destination must never be followed by a destructive source deletion. */
+    internal fun commitBeforeSourceDeletion(complete: () -> Boolean, persistNotes: () -> Boolean, onCommitted: () -> Unit) {
+        if (!complete()) throw IOException("Could not finalize the combined recording. Originals were kept.")
+        if (!persistNotes()) throw IOException("Could not save combined notes and tags. Originals were kept.")
+        onCommitted()
+    }
+
+    data class MergeLayout(val durationMs: Long, val offsetsMs: List<Long>)
+
 
     fun mergeTags(records: List<RecordingRecord>): List<String> =
         records.flatMap { it.tags }
@@ -27,7 +47,9 @@ object RecordingMerger {
             .filter { it.isNotEmpty() }
             .distinct()
 
-    fun mergeM4aFiles(inputs: List<File>, outputFile: File): Long {
+    fun mergeM4aFiles(inputs: List<File>, outputFile: File): Long = mergeWithLayout(inputs, outputFile).durationMs
+
+    fun mergeWithLayout(inputs: List<File>, outputFile: File): MergeLayout {
         require(inputs.size >= 2) { "Select at least two recordings to combine" }
         val canonicalOut = outputFile.canonicalFile
         for (file in inputs) {
@@ -63,6 +85,7 @@ object RecordingMerger {
             var hasWrittenSample = false
             var lastWrittenPtsUs = 0L
 
+            val offsetsMs = mutableListOf<Long>()
             inputs.forEachIndexed { index, input ->
                 val spec = if (index == 0) openedFirst else openAudioTrack(input)
                 try {
@@ -82,13 +105,16 @@ object RecordingMerger {
                     }
 
                     val basePtsUs = if (hasWrittenSample) lastWrittenPtsUs + frameDurationUs else 0L
+                    offsetsMs += basePtsUs / 1000L
+                    var originPtsUs: Long? = null
                     while (true) {
                         buffer.clear()
                         val sampleSize = spec.extractor.readSampleData(buffer, 0)
                         if (sampleSize < 0) break
 
                         val rawPts = spec.extractor.sampleTime.coerceAtLeast(0L)
-                        var pts = basePtsUs + rawPts
+                        if (originPtsUs == null) originPtsUs = rawPts
+                        var pts = basePtsUs + (rawPts - originPtsUs).coerceAtLeast(0L)
                         if (hasWrittenSample && pts <= lastWrittenPtsUs) {
                             pts = lastWrittenPtsUs + frameDurationUs
                         }
@@ -99,6 +125,7 @@ object RecordingMerger {
                         hasWrittenSample = true
                         spec.extractor.advance()
                     }
+                    if (originPtsUs == null) throw IOException("No audio samples in ${input.name}; originals were kept")
                 } finally {
                     runCatching { spec.extractor.release() }
                     if (index == 0) {
@@ -129,7 +156,7 @@ object RecordingMerger {
                 }
             }
 
-            return ((lastWrittenPtsUs + frameDurationUs) / 1000L).coerceAtLeast(1L)
+            return MergeLayout(((lastWrittenPtsUs + frameDurationUs) / 1000L).coerceAtLeast(1L), offsetsMs)
         } catch (t: Throwable) {
             if (muxerStarted) {
                 runCatching { muxer?.stop() }

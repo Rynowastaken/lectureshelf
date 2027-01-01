@@ -203,7 +203,7 @@ fun RecordScreen(
     val (statusTone, statusLabel) = when {
         session.isRecording && session.isPaused -> StatusTone.Warn to "Paused"
         session.isRecording -> StatusTone.Error to "Live"
-        ui.selectedCourseOverride != null -> StatusTone.Busy to "Manual"
+        ui.selectedCourseOverride != null -> StatusTone.Busy to "Course selected"
         ui.currentClass != null -> {
             if (ui.currentClass.kind == "upcoming") StatusTone.Busy to "Up next"
             else StatusTone.Ok to "In class"
@@ -241,10 +241,10 @@ fun RecordScreen(
 
     val fallbackSubtitle = when {
         courseAtoms.isNotEmpty() -> null
-        session.isRecording -> "Capturing background audio"
-        ui.selectedCourseOverride != null -> "Manual class override"
-        distinctCourses.isNotEmpty() -> "No class in session · Tap to pick a course"
-        else -> "Sync your schedule or record an untagged session"
+        session.isRecording -> "Recording in the background"
+        ui.selectedCourseOverride != null -> "Selected manually"
+        distinctCourses.isNotEmpty() -> "No class right now · Choose a course"
+        else -> "Import a timetable or choose a course"
     }
 
     val activeRoom = when {
@@ -285,7 +285,7 @@ fun RecordScreen(
             dateFormat = ui.dateFormat,
             courseName = activeCourseName,
             room = activeRoom.ifBlank { "Room" },
-            teacher = activeTeacher.ifBlank { "Instructor" },
+            teacher = activeTeacher.ifBlank { "Teacher" },
             slot = activeSlot.ifBlank { "1" },
             date = liveNowDate,
             timeText = liveNowTime
@@ -351,11 +351,6 @@ fun RecordScreen(
                                         style = MaterialTheme.typography.titleSmall,
                                         color = scheme.onSurface
                                     )
-                                    Text(
-                                        text = "Grant audio permission to capture classroom lectures.",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = dsh.textTertiary
-                                    )
                                 }
                             }
                             DshSecondaryButton(
@@ -402,9 +397,9 @@ fun RecordScreen(
                         OverviewFooterRow(
                             tone = if (ui.mcpStatus.running) StatusTone.Ok else StatusTone.Idle,
                             text = if (ui.mcpStatus.running) {
-                                "MCP · http://${ui.lanIp}:${ui.mcpStatus.port}/mcp"
+                                "AI assistants · On"
                             } else {
-                                "MCP · Server stopped"
+                                "AI assistants · Off"
                             }
                         )
                     },
@@ -420,7 +415,7 @@ fun RecordScreen(
                         summary = {
                             StatusDot(tone = StatusTone.Busy, size = 7.dp)
                             Text(
-                                text = "Agent · $latest",
+                                text = "Assistant · $latest",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = scheme.onSurfaceVariant,
                                 maxLines = 1,
@@ -429,7 +424,7 @@ fun RecordScreen(
                             )
                             Icon(
                                 imageVector = if (expandAgentCalls) DshIcons.ExpandLess else DshIcons.ExpandMore,
-                                contentDescription = if (expandAgentCalls) "Collapse agent activity" else "Expand agent activity",
+                                contentDescription = if (expandAgentCalls) "Collapse assistant activity" else "Expand assistant activity",
                                 modifier = Modifier.size(18.dp),
                                 tint = dsh.textTertiary
                             )
@@ -462,7 +457,7 @@ fun RecordScreen(
                                 label = if (ui.currentClass != null) {
                                     "Auto (${ui.currentClass.course.name})"
                                 } else {
-                                    "Auto schedule"
+                                    "Automatic from timetable"
                                 },
                                 selected = ui.selectedCourseOverride == null,
                                 onClick = { onSelectCourseOverride(null) }
@@ -574,7 +569,7 @@ fun RecordScreen(
     if (showDiscardDialog) {
         DshConfirmSheet(
             title = "Discard recording?",
-            message = "The current audio capture will be deleted and cannot be recovered.",
+            message = "This deletes the current recording and its notes. You can't undo this.",
             confirmLabel = "Discard",
             cancelLabel = "Keep recording",
             danger = true,
@@ -624,9 +619,9 @@ private fun CaptureStageCard(
             AnimatedContent(
                 targetState = when {
                     isRecording && isPaused -> "Recording paused"
-                    isRecording -> "Capturing AAC 128 kbps · .m4a"
-                    !hasMicPermission -> "Microphone permission required before recording"
-                    else -> "Continues cleanly in the background with screen off"
+                    isRecording -> "Recording"
+                    !hasMicPermission -> "Allow microphone access to record."
+                    else -> "Ready to record"
                 },
                 transitionSpec = {
                     fadeIn(DshMotion.quickTween(reduced)) togetherWith fadeOut(DshMotion.quickTween(reduced))
@@ -793,7 +788,7 @@ private fun CaptureComposerDock(
                             .clip(AppShape.radiusLg)
                             .clickable(
                                 role = Role.Button,
-                                onClickLabel = "Choose course tag",
+                                onClickLabel = "Choose course",
                                 onClick = onOpenCoursePicker
                             )
                             .padding(horizontal = 8.dp, vertical = 4.dp),
@@ -818,7 +813,7 @@ private fun CaptureComposerDock(
                                 text = if (hasMicPermission) {
                                     targetPathPreview
                                 } else {
-                                    "Tap mic to allow audio permission"
+                                    "Microphone access needed"
                                 },
                                 style = ClassRecorderTheme.mono.monoSmall,
                                 color = dsh.textTertiary,
@@ -892,7 +887,7 @@ private fun CaptureComposerDock(
                     }
 
                     DshPrimaryButton(
-                        label = "Finish",
+                        label = "Stop and save",
                         icon = DshIcons.Stop,
                         danger = true,
                         onClick = onFinish,
@@ -916,7 +911,7 @@ private fun CoursePickerSheet(
     val scheme = MaterialTheme.colorScheme
     AppSheet(
         onDismiss = onDismiss,
-        title = "Tag recording course"
+        title = "Choose course"
     ) {
         Column(
             modifier = Modifier
@@ -926,9 +921,9 @@ private fun CoursePickerSheet(
             SheetGroup {
                 val isAutoSelected = selectedOverride == null
                 ListPageRow(
-                    title = "Automatic from schedule",
+                    title = "Automatic from timetable",
                     subtitle = currentClassName?.let { "Currently matches $it" }
-                        ?: "Uses current timetable slot or Uncategorized",
+                        ?: "Uses the current class, or saves as Uncategorized",
                     modifier = Modifier.semantics { selected = isAutoSelected },
                     leading = {
                         SettingsIcon(icon = DshIcons.AutoAwesome, tintSlot = 0)

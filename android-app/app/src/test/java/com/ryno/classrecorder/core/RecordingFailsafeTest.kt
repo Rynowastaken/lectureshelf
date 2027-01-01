@@ -58,6 +58,59 @@ class RecordingFailsafeTest {
     }
 
     @Test
+    fun unavailablePrimaryDoesNotCrashOrLosePendingAudioAndRetriesLater() {
+        val files = tempFolder.newFolder("files-storage-loss")
+        val unavailable = File(files, "volume").apply { writeText("not a directory") }
+        val target = File(unavailable, "lecture.m4a")
+        val take = RecordingRecord("A", target.path, "Class", "", "", "", 42L, 0L, "recording", "", emptyList())
+        val pending = RecordingFailsafe.fallbackFile(files, take.id).apply {
+            parentFile!!.mkdirs()
+            writeText("synthetic audio bytes")
+        }
+        assertNull(RecordingFailsafe.resolveOrRecoverAudioFile(files, take, null))
+        assertEquals("synthetic audio bytes", pending.readText())
+        unavailable.delete()
+        unavailable.mkdir()
+        assertEquals(target, RecordingFailsafe.resolveOrRecoverAudioFile(files, take, null))
+        assertEquals("synthetic audio bytes", target.readText())
+        assertFalse(pending.exists())
+    }
+
+    @Test
+    fun fallbacksDoNotCollideAndSupersedeHeadersLeftByFailedEncoders() {
+        val files = tempFolder.newFolder("files-fallbacks")
+        val takeA = RecordingRecord("A", File(files, "A/lecture.m4a").path, "A", "", "", "", 0, 0, "recording", "", emptyList())
+        val takeB = takeA.copy(id = "B", filePath = File(files, "B/lecture.m4a").path)
+        val sourceA = RecordingFailsafe.fallbackFile(files, takeA.id)
+        val sourceB = RecordingFailsafe.fallbackFile(files, takeB.id)
+        assertNotEquals(sourceA, sourceB)
+        sourceA.parentFile!!.mkdirs()
+        sourceA.writeText("take A")
+        sourceB.writeText("take B")
+        File(takeA.filePath).apply { parentFile!!.mkdirs(); writeText("header only") }
+        assertEquals("take A", RecordingFailsafe.resolveOrRecoverAudioFile(files, takeA, null)?.readText())
+        assertEquals("take B", sourceB.readText())
+        assertEquals("take B", RecordingFailsafe.resolveOrRecoverAudioFile(files, takeB, null)?.readText())
+    }
+
+    @Test
+    fun endingPreviousTakeDoesNotReleaseNewTakesLease() {
+        val take = RecordingRecord("lease-A", "/unused", "", "", "", "", 0, 0, "recording", "", emptyList())
+        val other = take.copy(id = "lease-B")
+        try {
+            CaptureOwnership.prepare { take }
+            CaptureOwnership.prepare { other }
+            assertTrue(CaptureOwnership.inUse(take.id))
+            CaptureOwnership.release(take.id)
+            assertFalse(CaptureOwnership.inUse(take.id))
+            assertTrue(CaptureOwnership.inUse(other.id))
+        } finally {
+            CaptureOwnership.release(take.id)
+            CaptureOwnership.release(other.id)
+        }
+    }
+
+    @Test
     fun savePendingCompletionWritesHashedSidecarWithoutCollisions() {
         val dir = tempFolder.newFolder("files")
         RecordingFailsafe.savePendingCompletion(dir, "rec/123", 99_000L)

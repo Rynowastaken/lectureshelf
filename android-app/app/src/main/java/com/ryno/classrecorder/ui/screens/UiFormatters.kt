@@ -97,7 +97,7 @@ object UiFormatters {
     }
 
     /**
-     * Sanitizes filesystem-unsafe characters identically to Rust's `sanitize_segment`,
+     * Sanitizes ZIP archive components for Android and desktop extraction,
      * capping length to 100 characters and neutralizing Windows reserved device names.
      */
     fun sanitizePathSegment(raw: String, fallback: String = "Uncategorized"): String {
@@ -160,43 +160,11 @@ object UiFormatters {
         dateFormat: String,
         courseName: String = "Intro to Algorithms",
         room: String = "Room 204",
-        teacher: String = "Instructor",
+        teacher: String = "Teacher",
         slot: String = "3",
         date: LocalDate = SAMPLE_PREVIEW_DATE,
         timeText: String = "1015"
-    ): String {
-        val safeCourse = sanitizePathSegment(courseName, "Uncategorized")
-        val safeRoom = sanitizePathSegment(room, "Room")
-        val safeTeacher = sanitizePathSegment(teacher, "Instructor")
-        val effectiveTemplate = template.trim().ifEmpty { AppDefaults.FILENAME_TEMPLATE }
-        val formattedDate = formatPreviewDate(
-            date,
-            dateFormat.trim().ifEmpty { AppDefaults.DATE_FORMAT }
-        )
-        val rawStem = effectiveTemplate
-            .replace("{class}", safeCourse)
-            .replace("{course}", safeCourse)
-            .replace("{date}", formattedDate)
-            .replace("{lesson number}", "1")
-            .replace("{lesson_number}", "1")
-            .replace("{lession number}", "1")
-            .replace("{lession_number}", "1")
-            .replace("{lesson}", "1")
-            .replace("{lession}", "1")
-            .replace("{room}", safeRoom)
-            .replace("{teacher}", safeTeacher)
-            .replace("{time}", timeText)
-            .replace("{slot}", slot)
-        val stem = sanitizePathSegment(rawStem, "${formattedDate}_${timeText}_$safeCourse")
-        return if (stem.endsWith(".m4a", ignoreCase = true)) stem else "$stem.m4a"
-    }
-
-    private fun formatPreviewDate(date: LocalDate, pattern: String): String =
-        runCatching {
-            DateTimeFormatter.ofPattern(pattern, Locale.US).format(date)
-        }.getOrElse {
-            DateTimeFormatter.ISO_LOCAL_DATE.format(date)
-        }
+    ): String = RecordingNames.preview(template, dateFormat, courseName, room, teacher, slot, date, timeText)
 
     fun copyToClipboard(context: Context, label: String, text: String) {
         val cm = context.getSystemService(ClipboardManager::class.java)

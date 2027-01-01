@@ -84,14 +84,14 @@ object AppUpdater {
             }
             val code = conn.responseCode
             if (code !in 200..299) {
-                return UpdateCheckResult.Error("GitHub returned HTTP $code")
+                return UpdateCheckResult.Error("GitHub returned error $code. Try again later.")
             }
             if (conn.contentLengthLong > MAX_RELEASE_JSON_BYTES) {
-                return UpdateCheckResult.Error("Release metadata exceeds 1 MiB limit")
+                return UpdateCheckResult.Error("Update information is too large.")
             }
             val body = conn.inputStream.use { readBoundedUtf8(it, MAX_RELEASE_JSON_BYTES) }
             val release = parseReleaseJson(body)
-                ?: return UpdateCheckResult.Error("No APK asset found in latest release")
+                ?: return UpdateCheckResult.Error("The latest release has no Android installer.")
 
             if (isNewerVersion(release.versionTag, currentVersion)) {
                 UpdateCheckResult.UpdateAvailable(release)
@@ -99,7 +99,7 @@ object AppUpdater {
                 UpdateCheckResult.UpToDate(release.cleanVersion)
             }
         } catch (e: Exception) {
-            UpdateCheckResult.Error(e.message?.take(120) ?: "Unable to reach GitHub")
+            UpdateCheckResult.Error("Couldn't read update information from GitHub. Try again.")
         } finally {
             conn?.disconnect()
         }
@@ -138,12 +138,12 @@ object AppUpdater {
             conn = openFollowingRedirects(update.apkDownloadUrl)
             val code = conn.responseCode
             if (code !in 200..299) {
-                return Result.failure(IllegalStateException("Download failed (HTTP $code)"))
+                return Result.failure(IllegalStateException("Server returned error $code"))
             }
 
             val totalBytes = conn.contentLengthLong.takeIf { it > 0L } ?: update.apkSizeBytes
             if (totalBytes > MAX_APK_BYTES) {
-                return Result.failure(IllegalStateException("APK exceeds maximum allowed size of 200 MiB"))
+                return Result.failure(IllegalStateException("The update file exceeds the size limit."))
             }
 
             var downloaded = 0L
@@ -157,7 +157,7 @@ object AppUpdater {
                         if (read <= 0) break
                         downloaded += read
                         if (downloaded > MAX_APK_BYTES) {
-                            throw IllegalStateException("APK exceeds maximum allowed size of 200 MiB")
+                            throw IllegalStateException("The update file exceeds the size limit.")
                         }
                         output.write(buf, 0, read)
                         if (totalBytes > 0L) {
@@ -314,7 +314,7 @@ object AppUpdater {
             if (read <= 0) break
             total += read
             if (total > maxBytes) {
-                throw IllegalStateException("Release metadata exceeds 1 MiB limit")
+                throw IllegalStateException("Update information is too large.")
             }
             out.write(buf, 0, read)
         }
@@ -350,10 +350,10 @@ object AppUpdater {
         val installedDigests = extractSigningCertSha256(installedInfo.signingInfo)
         val archiveDigests = extractSigningCertSha256(archiveInfo.signingInfo)
         if (installedDigests.isEmpty() || archiveDigests.isEmpty()) {
-            return "Unable to verify APK signing certificate"
+            return "Couldn't verify the update signature. Installation blocked."
         }
         if (installedDigests != archiveDigests) {
-            return "APK signing certificate does not match installed app"
+            return "The update signature doesn't match your installed app. Installation blocked."
         }
         return null
     }

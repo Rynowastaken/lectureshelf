@@ -7,13 +7,13 @@ import androidx.compose.material3.Shapes
 import androidx.compose.ui.unit.dp
 
 /**
- * DSH Go 5-stop shape scale + stadium pill, ported from dsh_shapes.dart.
+ * Mist’s shape scale: compact actions, 18dp cards, and a separate capsule for icon navigation.
  */
 object AppShape {
     val xs = 6.dp
     val sm = 10.dp
     val md = 14.dp
-    val lg = 20.dp
+    val lg = 18.dp
     val xl = 28.dp
 
     val radiusXs: CornerBasedShape = RoundedCornerShape(xs)
@@ -21,7 +21,7 @@ object AppShape {
     val radiusMd: CornerBasedShape = RoundedCornerShape(md)
     val radiusLg: CornerBasedShape = RoundedCornerShape(lg)
     val radiusXl: CornerBasedShape = RoundedCornerShape(xl)
-    val sheetTop: CornerBasedShape = RoundedCornerShape(topStart = xl, topEnd = xl)
+    val sheetTop: CornerBasedShape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
     val pill: CornerBasedShape = CircleShape
 }
 

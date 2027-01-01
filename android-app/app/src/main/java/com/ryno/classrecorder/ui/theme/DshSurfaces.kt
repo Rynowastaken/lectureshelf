@@ -60,8 +60,8 @@ data class DshSurfaces(
             return DshSurfaces(
                 backdropTop = n.mistTop,
                 backdropBottom = n.mistBottom,
-                glowPrimary = accent.glow.copy(alpha = 0.42f),
-                glowSecondary = accent.haze.copy(alpha = 0.38f),
+                glowPrimary = accent.glow.copy(alpha = 0.20f),
+                glowSecondary = accent.haze.copy(alpha = 0.12f),
                 userBubble = accent.bubble,
                 scrim = n.scrim.copy(alpha = 0.32f),
                 darkTheme = false,
@@ -70,8 +70,8 @@ data class DshSurfaces(
                     fill = white.copy(alpha = 0.86f),
                     fallbackFill = n.mistLowest.copy(alpha = 0.96f),
                     hairline = ink.copy(alpha = 0.11f),
-                    rim = white.copy(alpha = 0.85f),
-                    blurSigma = 18f,
+                    rim = Color.Transparent,
+                    blurSigma = 14f,
                     shadows = listOf(
                         GlassShadow(color = ink.copy(alpha = 0.08f), blurRadius = 24.dp, offsetY = 8.dp),
                         GlassShadow(color = ink.copy(alpha = 0.05f), blurRadius = 3.dp, offsetY = 1.dp)
@@ -81,23 +81,23 @@ data class DshSurfaces(
                     fill = n.mistLow.copy(alpha = 0.94f),
                     fallbackFill = n.mistLow,
                     hairline = ink.copy(alpha = 0.07f),
-                    rim = white.copy(alpha = 0.90f),
-                    blurSigma = 24f,
+                    rim = Color.Transparent,
+                    blurSigma = 16f,
                     shadows = listOf(
                         GlassShadow(color = ink.copy(alpha = 0.10f), blurRadius = 32.dp, offsetY = 8.dp)
                     )
                 ),
                 card = GlassStyle(
-                    fill = white.copy(alpha = 0.64f),
+                    fill = white.copy(alpha = 0.72f),
                     fallbackFill = white.copy(alpha = 0.74f),
-                    hairline = ink.copy(alpha = 0.06f),
-                    rim = white.copy(alpha = 0.72f)
+                    hairline = ink.copy(alpha = 0.08f),
+                    rim = Color.Transparent
                 ),
                 pill = GlassStyle(
                     fill = white.copy(alpha = 0.56f),
                     fallbackFill = white.copy(alpha = 0.68f),
                     hairline = ink.copy(alpha = 0.07f),
-                    rim = white.copy(alpha = 0.75f)
+                    rim = Color.Transparent
                 )
             )
         }
@@ -110,8 +110,8 @@ data class DshSurfaces(
             return DshSurfaces(
                 backdropTop = n.nightTop,
                 backdropBottom = n.nightBottom,
-                glowPrimary = accent.glowDark.copy(alpha = 0.28f),
-                glowSecondary = accent.hazeDark.copy(alpha = 0.24f),
+                glowPrimary = accent.glowDark.copy(alpha = 0.14f),
+                glowSecondary = accent.hazeDark.copy(alpha = 0.09f),
                 userBubble = accent.bubbleDark,
                 scrim = black.copy(alpha = 0.48f),
                 darkTheme = true,
@@ -120,8 +120,8 @@ data class DshSurfaces(
                     fill = smoke.copy(alpha = 0.88f),
                     fallbackFill = smoke.copy(alpha = 0.97f),
                     hairline = white.copy(alpha = 0.13f),
-                    rim = white.copy(alpha = 0.15f),
-                    blurSigma = 18f,
+                    rim = Color.Transparent,
+                    blurSigma = 14f,
                     shadows = listOf(
                         GlassShadow(color = black.copy(alpha = 0.35f), blurRadius = 24.dp, offsetY = 8.dp),
                         GlassShadow(color = black.copy(alpha = 0.25f), blurRadius = 3.dp, offsetY = 1.dp)
@@ -131,8 +131,8 @@ data class DshSurfaces(
                     fill = n.sheetDark.copy(alpha = 0.94f),
                     fallbackFill = n.sheetDark,
                     hairline = white.copy(alpha = 0.08f),
-                    rim = white.copy(alpha = 0.10f),
-                    blurSigma = 24f,
+                    rim = Color.Transparent,
+                    blurSigma = 16f,
                     shadows = listOf(
                         GlassShadow(color = black.copy(alpha = 0.40f), blurRadius = 32.dp, offsetY = 8.dp)
                     )
@@ -141,13 +141,13 @@ data class DshSurfaces(
                     fill = white.copy(alpha = 0.055f),
                     fallbackFill = white.copy(alpha = 0.065f),
                     hairline = white.copy(alpha = 0.07f),
-                    rim = white.copy(alpha = 0.06f)
+                    rim = Color.Transparent
                 ),
                 pill = GlassStyle(
                     fill = white.copy(alpha = 0.065f),
                     fallbackFill = white.copy(alpha = 0.075f),
                     hairline = white.copy(alpha = 0.08f),
-                    rim = white.copy(alpha = 0.08f)
+                    rim = Color.Transparent
                 )
             )
         }

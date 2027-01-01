@@ -43,7 +43,6 @@ import com.ryno.classrecorder.core.audio.MicFallbackReason
 import com.ryno.classrecorder.core.audio.MicUiSnapshot
 import com.ryno.classrecorder.ui.components.AppSheet
 import com.ryno.classrecorder.ui.components.DshIcons
-import com.ryno.classrecorder.ui.components.DshSecondaryButton
 import com.ryno.classrecorder.ui.components.EmptyView
 import com.ryno.classrecorder.ui.components.ListCardDivider
 import com.ryno.classrecorder.ui.components.ListPageRow
@@ -103,7 +102,7 @@ fun MicrophoneStatusChip(
     val label = when {
         isRecording && isMicFallback -> {
             val active = activeMicLabel?.takeIf { it.isNotBlank() } ?: "Default"
-            "$active (fallback)"
+            "$active (default mic)"
         }
         isRecording -> activeMicLabel?.takeIf { it.isNotBlank() } ?: micState.activeState.activeLabel
         else -> when (val active = micState.activeState) {
@@ -198,9 +197,17 @@ fun MicrophoneStatusChip(
     }
 }
 
+/** Selectors change a saved preference. Never infer the current route from it. */
+internal fun microphonePickerContext(isRecording: Boolean, activeRecordingMic: String?): Pair<String, String?> {
+    if (!isRecording) return "Microphone" to null
+    val name = activeRecordingMic?.trim()?.takeIf { it.isNotEmpty() }
+    return "Mic for next recording" to (name?.let { "This recording keeps using $it." }
+        ?: "The microphone for this recording won't change.")
+}
+
 /**
- * Shared Mist Glass bottom sheet used by BOTH SettingsScreen and RecordScreen.
- * Triggers a device refresh on open and reflects live updates from the shared audio monitor.
+ * Shared input preference sheet. In an active or paused take, make the selection's
+ * scope visible before the first option. Selection never reroutes a live recorder.
  */
 @Composable
 fun MicrophonePickerSheet(
@@ -211,7 +218,8 @@ fun MicrophonePickerSheet(
     onSelectDevice: (AudioInputDevice) -> Unit,
     onRequestBluetoothPermission: () -> Unit,
     onRefreshDevices: () -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    activeRecordingMic: String? = null
 ) {
     val scheme = MaterialTheme.colorScheme
     val dsh = ClassRecorderTheme.dshColors
@@ -236,22 +244,31 @@ fun MicrophonePickerSheet(
     val needsBluetoothPermissionPrompt =
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !state.hasBluetoothConnectPermission
 
+    val (pickerTitle, currentInputHint) = microphonePickerContext(isRecording, activeRecordingMic)
     AppSheet(
         onDismiss = onDismiss,
-        title = "Microphone"
+        title = pickerTitle
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
         ) {
+            currentInputHint?.let { hint ->
+                Text(
+                    text = hint,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = scheme.onSurfaceVariant,
+                    modifier = Modifier.padding(start = AppSpace.sheetGutter, end = AppSpace.sheetGutter, bottom = 10.dp)
+                )
+            }
             // 1. Default · Automatic
             SheetGroup {
                 val isDefaultSelected = state.isDefaultSelected
                 ListPageRow(
-                    title = "Default · Automatic",
-                    subtitle = defaultDeviceName?.let { "Currently $it" }
-                        ?: "System chooses best available input",
+                    title = "Device default",
+                    subtitle = defaultDeviceName?.let { "Default input: $it" }
+                        ?: "Uses your device's default mic",
                     modifier = Modifier.semantics { selected = isDefaultSelected },
                     leading = { SettingsIcon(icon = DshIcons.AutoAwesome, tintSlot = 0) },
                     trailing = if (isDefaultSelected) {
@@ -279,13 +296,14 @@ fun MicrophonePickerSheet(
             val unavailable = state.savedUnavailableDescriptor
             if (unavailable != null) {
                 val fallbackTarget = defaultDeviceName ?: "default"
+                val fallbackLabel = if (isRecording) "Next recording: $fallbackTarget" else "Using $fallbackTarget"
                 val unavailableSubtitle = when (state.fallbackReason) {
                     MicFallbackReason.BLUETOOTH_PERMISSION_DENIED ->
-                        "Bluetooth permission needed · Using $fallbackTarget"
+                        "$fallbackLabel · Bluetooth access needed"
                     MicFallbackReason.AMBIGUOUS_MATCH ->
-                        "Multiple matching devices · Using $fallbackTarget"
+                        "Multiple devices match · $fallbackLabel"
                     else ->
-                        "Disconnected · Falling back to $fallbackTarget"
+                        "Disconnected · $fallbackLabel"
                 }
                 SheetGroup(title = "Unavailable") {
                     ListPageRow(
@@ -323,7 +341,7 @@ fun MicrophonePickerSheet(
                         ListPageRow(
                             title = device.displayName,
                             subtitle = if (btPermBlocked) {
-                                "${device.detailLabel} · Bluetooth permission required"
+                                "${device.detailLabel} · Bluetooth access needed"
                             } else {
                                 device.detailLabel
                             },
@@ -360,13 +378,13 @@ fun MicrophonePickerSheet(
 
             // 4. Built-in inputs
             if (builtInDevices.isNotEmpty()) {
-                SheetGroup(title = "Built-in") {
+                SheetGroup(title = if (builtInDevices.size > 1 || externalDevices.isNotEmpty()) "Built-in" else null) {
                     builtInDevices.forEachIndexed { idx, device ->
                         if (idx > 0) ListCardDivider(startIndent = 60.dp)
                         val isSelected = state.selectedAvailableDevice?.id == device.id
                         ListPageRow(
                             title = device.displayName,
-                            subtitle = device.detailLabel.takeIf { it.isNotBlank() },
+                            subtitle = device.detailLabel.takeIf { it.isNotBlank() && (builtInDevices.size > 1 || !it.equals("Built-in microphone", ignoreCase = true)) },
                             modifier = Modifier.semantics { selected = isSelected },
                             leading = { SettingsIcon(icon = DshIcons.Mic, tintSlot = 7) },
                             trailing = if (isSelected) {
@@ -394,45 +412,26 @@ fun MicrophonePickerSheet(
                 EmptyView(
                     icon = DshIcons.MicOff,
                     title = "No microphones detected",
-                    message = "Connect a USB or Bluetooth mic, or check audio permission.",
+                    message = "Connect a USB or Bluetooth mic, or allow microphone access.",
                     compact = true
                 )
             }
 
             // 5. Optional Android 12+ Bluetooth permission prompt
             if (needsBluetoothPermissionPrompt) {
-                SheetGroup(title = "Bluetooth microphones") {
+                SheetGroup {
                     ListPageRow(
-                        title = "Allow Bluetooth devices",
-                        subtitle = "Needed on Android 12+ to route Bluetooth headsets",
+                        title = "Allow Bluetooth",
+                        subtitle = "Detect and use Bluetooth mics.",
                         leading = { SettingsIcon(icon = DshIcons.Bluetooth, tintSlot = 0) },
-                        trailing = {
-                            DshSecondaryButton(
-                                label = "Allow",
-                                onClick = onRequestBluetoothPermission
-                            )
-                        },
-                        showChevron = false,
                         onClick = onRequestBluetoothPermission
                     )
                 }
             }
 
-            if (isRecording) {
+            if (!isRecording && !hasMicPermission) {
                 Text(
-                    text = "Recording in progress. Changes apply to the next recording.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = dsh.textTertiary,
-                    modifier = Modifier.padding(
-                        start = AppSpace.sheetGutter + 8.dp,
-                        end = AppSpace.sheetGutter + 8.dp,
-                        top = 6.dp,
-                        bottom = 2.dp
-                    )
-                )
-            } else if (!hasMicPermission) {
-                Text(
-                    text = "Grant microphone access before starting a recording.",
+                    text = "Allow microphone access to record.",
                     style = MaterialTheme.typography.bodySmall,
                     color = dsh.textTertiary,
                     modifier = Modifier.padding(

@@ -11,6 +11,7 @@ internal data class PortalScheduleEndpoint private constructor(
 ) {
     val origin: String = URI("https", null, host, port, null, null, null).toString()
     val url: String = "$origin$TIMETABLE_PATH"
+    val dashboardUrl: String = "$origin/"
 
     fun isPortalPage(url: String): Boolean = httpsUri(url)?.let {
         it.host.equals(host, ignoreCase = true) && canonicalPort(it.port) == port
@@ -24,18 +25,25 @@ internal data class PortalScheduleEndpoint private constructor(
 
     fun identityHost(url: String): String? {
         val uri = httpsUri(url) ?: return null
-        return uri.host.lowercase(Locale.ROOT).takeIf {
-            canonicalPort(uri.port) == -1 && it in identityHosts
+        if (canonicalPort(uri.port) != -1 || uri.rawFragment != null) return null
+        val identityHost = uri.host.lowercase(Locale.ROOT)
+        // Discord Push is a separate, owner-configured issuer. Only its two
+        // browser navigation routes belong to the ePortal authentication flow.
+        if (host == "ep.rynowastaken.me" && port == -1 && identityHost == DISCORD_PUSH_HOST) {
+            return identityHost.takeIf { uri.rawPath in DISCORD_PUSH_NAVIGATION_PATHS }
         }
+        return identityHost.takeIf { it in identityHosts }
     }
 
     val signInMethods: String
-        get() = if (identityHosts.isEmpty()) "Use the email code on Cloudflare Access to sign in."
-        else "Choose Discord, osu!, or an email code to sign in here."
+        get() = if (identityHosts.isEmpty()) "Enter your email code to sign in."
+        else "Choose Discord Push, Discord, osu!, or an email code. Google sign-in requires a browser."
 
     companion object {
         const val TIMETABLE_PATH = "/api/class-schedule"
         private const val CLOUDFLARE_ACCESS_SUFFIX = ".cloudflareaccess.com"
+        private const val DISCORD_PUSH_HOST = "discord-access-oidc-pilot.rynowastaken.workers.dev"
+        private val DISCORD_PUSH_NAVIGATION_PATHS = setOf("/api/auth/oauth2/authorize", "/approval")
         private val PERSONAL_PORTAL_IDENTITY_HOSTS = setOf(
             "discord-access-oidc.rynowastaken.workers.dev",
             "osu-access-oidc.rynowastaken.workers.dev",

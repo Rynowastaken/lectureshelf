@@ -1,15 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
-    android:width="108dp"
-    android:height="108dp"
-    android:viewportWidth="108"
-    android:viewportHeight="108">
-    <path
-        android:fillColor="#000000"
-        android:pathData="M44,53Q40,53 40,57V70H48V57Q48,53 44,53Z
-            M56,38Q51,38 51,43V70H61V43Q61,38 56,38Z
-            M67.2,44.4Q62.9,45.6 64.1,50L69.2,69H78.8L72.8,47.5Q71.6,43.2 67.2,44.4Z" />
-    <path
-        android:fillColor="#000000"
-        android:pathData="M32,31Q27,31 27,36V70Q27,74.5 32,74.5H77.5Q82,74.5 82,70.25Q82,66 77.5,66H36.5V36Q36.5,31 32,31Z" />
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="256" android:viewportHeight="256">
+    <!-- Original Shelf of sound: artwork centered within adaptive icon safe zone. -->
+    <group android:pivotX="128" android:pivotY="138" android:scaleX="0.73" android:scaleY="0.73" android:translateY="-10">
+        <path android:fillColor="#000000" android:pathData="M52 116a14 14 0 0 1 28 0v64H52z" />
+        <path android:fillColor="#000000" android:pathData="M176 108a14 14 0 0 1 28 0v72h-28z" />
+        <path android:fillColor="#000000" android:pathData="M83 84a14 14 0 0 1 28 0v96H83z" />
+        <path android:fillColor="#000000" android:pathData="M145 72a14 14 0 0 1 28 0v108h-28z" />
+        <path android:fillColor="#000000" android:pathData="M114 128a14 14 0 0 1 28 0v52h-28z" />
+        <path android:fillColor="#000000" android:pathData="M52 188H204A8 8 0 0 1 212 196A8 8 0 0 1 204 204H52A8 8 0 0 1 44 196A8 8 0 0 1 52 188Z" />
+    </group>
 </vector>

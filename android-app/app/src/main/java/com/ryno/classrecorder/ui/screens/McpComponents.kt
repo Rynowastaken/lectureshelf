@@ -39,7 +39,8 @@ fun McpEndpointsBlock(
     lanIp: String,
     port: Int,
     onCopied: (String) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    canCopy: () -> Boolean = { true }
 ) {
     val context = LocalContext.current
     val endpointUrl = "http://$lanIp:$port/mcp"
@@ -50,20 +51,24 @@ fun McpEndpointsBlock(
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         CodeWell(
-            label = "LAN endpoint · 0.0.0.0:$port",
+            label = "Connection address",
             text = endpointUrl,
             onCopy = {
-                UiFormatters.copyToClipboard(context, "MCP endpoint URL", endpointUrl)
-                onCopied("Copied LAN endpoint")
+                if (canCopy()) {
+                    UiFormatters.copyToClipboard(context, "Connection address", endpointUrl)
+                    onCopied("Connection address copied")
+                }
             }
         )
 
         CodeWell(
-            label = "USB / ADB tunnel",
+            label = "Connect over USB (ADB)",
             text = adbCmd,
             onCopy = {
-                UiFormatters.copyToClipboard(context, "ADB forward command", adbCmd)
-                onCopied("Copied ADB command")
+                if (canCopy()) {
+                    UiFormatters.copyToClipboard(context, "USB forwarding command", adbCmd)
+                    onCopied("USB command copied")
+                }
             }
         )
     }
@@ -85,7 +90,7 @@ fun McpServerSheet(
 
     AppSheet(
         onDismiss = onDismiss,
-        title = "On-device MCP server"
+        title = "AI assistants"
     ) {
         Column(
             modifier = Modifier
@@ -105,26 +110,22 @@ fun McpServerSheet(
                             tintSlot = 0
                         )
                     },
-                    title = if (running) "Server active" else "Server stopped",
-                    subtitle = if (running) {
-                        "Listening on 0.0.0.0:$port"
-                    } else {
-                        "Enable so local or LAN agents can connect"
-                    },
+                    title = if (running) "Connection on" else "Connection off",
+                    subtitle = "When enabled, apps on this Wi-Fi can read your timetable and recordings, read and write notes, and control recording.",
                     trailing = {
                         Switch(
                             checked = running,
                             onCheckedChange = { onToggleMcp() },
                             colors = dshSwitchColors(),
                             modifier = Modifier.semantics {
-                                contentDescription = "Toggle on-device MCP server"
+                                contentDescription = "Allow AI assistants"
                             }
                         )
                     },
                     footer = {
                         OverviewFooterRow(
                             tone = if (running) StatusTone.Ok else StatusTone.Idle,
-                            text = if (running) activeUrl else "Port $port · LAN (0.0.0.0)"
+                            text = if (running) activeUrl else "Local network · port $port"
                         )
                     }
                 )
@@ -138,7 +139,7 @@ fun McpServerSheet(
 
             if (ui.mcpStatus.recentCalls.isNotEmpty()) {
                 Spacer(Modifier.height(8.dp))
-                SheetGroup(title = "Recent agent calls") {
+                SheetGroup(title = "Recent assistant activity") {
                     val recent = ui.mcpStatus.recentCalls.takeLast(5).asReversed()
                     recent.forEachIndexed { idx, call ->
                         if (idx > 0) ListCardDivider(startIndent = 60.dp)

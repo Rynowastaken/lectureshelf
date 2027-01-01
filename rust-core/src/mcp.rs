@@ -897,6 +897,7 @@ mod tests {
                     slot: "1".to_string(),
                     time: "08:10~09:00".to_string(),
                     days: vec![None; 7],
+                    manual: false,
                 }],
             })
             .unwrap();

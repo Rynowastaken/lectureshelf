@@ -19,7 +19,8 @@ data class CourseSlot(
 data class TimeSlotRow(
     val slot: String,
     val time: String,
-    val days: List<CourseSlot?>
+    val days: List<CourseSlot?>,
+    val manual: Boolean = false
 )
 
 data class UnifiedSchedule(
@@ -95,7 +96,8 @@ object JsonModels {
                 TimeSlotRow(
                     slot = row.optString("slot"),
                     time = row.optString("time"),
-                    days = days
+                    days = days,
+                    manual = row.optBoolean("manual", false)
                 )
             )
         }

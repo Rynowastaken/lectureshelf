@@ -74,7 +74,7 @@ fun GlassIconButton(
     tier: GlassTier = GlassTier.Chrome,
     visualSize: Dp = 44.dp,
     iconSize: Dp = 20.dp,
-    iconTint: Color = MaterialTheme.colorScheme.onSurface,
+    iconTint: Color = MaterialTheme.colorScheme.primary,
     badgeTone: StatusTone? = null,
     enabled: Boolean = true
 ) {
@@ -158,7 +158,7 @@ fun GlassPill(
     val reduced = ClassRecorderTheme.reducedMotion
     val expanded = expandedContent != null
     val cornerRadius by animateDpAsState(
-        targetValue = if (expanded) AppShape.md else 24.dp,
+        targetValue = if (expanded) AppShape.lg else AppShape.md,
         animationSpec = DshMotion.standardTween(reduced),
         label = "glassPillRadius"
     )
@@ -296,7 +296,7 @@ fun StatusChip(
     val boxMod = if (onClick != null) {
         modifier
             .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-            .clip(CircleShape)
+            .clip(AppShape.radiusSm)
             .clickable(role = Role.Button, onClick = onClick)
     } else modifier
 
@@ -307,7 +307,7 @@ fun StatusChip(
         Row(
             modifier = Modifier
                 .defaultMinSize(minHeight = 26.dp)
-                .clip(CircleShape)
+                .clip(AppShape.radiusXs)
                 .background(bg)
                 .padding(horizontal = 10.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically

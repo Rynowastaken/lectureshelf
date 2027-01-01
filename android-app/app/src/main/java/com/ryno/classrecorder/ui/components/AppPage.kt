@@ -1,10 +1,14 @@
 package com.ryno.classrecorder.ui.components
 
+import androidx.activity.BackEventCompat
 import androidx.activity.compose.PredictiveBackHandler
+import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -36,6 +40,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -52,12 +59,29 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.ryno.classrecorder.ui.theme.AppShape
 import com.ryno.classrecorder.ui.theme.AppSpace
 import com.ryno.classrecorder.ui.theme.ClassRecorderTheme
 import com.ryno.classrecorder.ui.theme.DshMotion
 import com.ryno.classrecorder.ui.theme.GlassTier
 import com.ryno.classrecorder.ui.theme.tabular
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlin.math.abs
+
+// Android progress is unsigned for both edges. A re-grab must begin at the current
+// visible transform, including when it interrupts a previous gesture's return spring.
+internal fun signedBackTravel(from: Float, progress: Float, rightEdge: Boolean): Float {
+    val end = if (rightEdge) -1f else 1f
+    return from + (end - from) * progress.coerceIn(0f, 1f)
+}
+
+@Composable
+private fun AppPageBackdrop(shared: Boolean, modifier: Modifier, content: @Composable BoxScope.() -> Unit) {
+    if (shared) Box(modifier, content = content) else DshBackdrop(modifier, content)
+}
 
 /**
  * Secondary full-screen page frame ported from DSH Go's AppPage in page_frame.dart.
@@ -70,6 +94,9 @@ fun AppPage(
     title: String,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    contentMotion: Modifier = Modifier,
+    handleBackGesture: Boolean = true,
+    sharedBackdrop: Boolean = false,
     hero: (@Composable () -> Unit)? = null,
     actions: @Composable RowScope.() -> Unit = {},
     content: LazyListScope.() -> Unit
@@ -83,7 +110,8 @@ fun AppPage(
         .union(WindowInsets.ime)
         .asPaddingValues()
         .calculateBottomPadding()
-    val titleLineHeight = MaterialTheme.typography.titleMedium.lineHeight
+    val compactHeader = hero == null
+    val titleLineHeight = if (compactHeader) 28.sp else MaterialTheme.typography.titleMedium.lineHeight
     val minBarHeight = with(density) {
         val pillBandHeight = if (titleLineHeight.isSp) titleLineHeight.toDp() + 26.dp else 56.dp
         maxOf(56.dp, pillBandHeight)
@@ -97,13 +125,28 @@ fun AppPage(
     val topReserved = statusTop + barHeight
 
     var backProgress by remember { mutableFloatStateOf(0f) }
-    PredictiveBackHandler { progress ->
+    val scope = rememberCoroutineScope()
+    var returning by remember { mutableStateOf<Job?>(null) }
+    val reduceNow by rememberUpdatedState(reduced)
+    if (handleBackGesture) PredictiveBackHandler { progress ->
+        returning?.cancel()
+        val from = backProgress
         try {
-            progress.collect { event -> backProgress = event.progress }
-            backProgress = 0f
+            progress.collect { event ->
+                backProgress = if (reduceNow) 0f else
+                    signedBackTravel(from, event.progress, event.swipeEdge == BackEventCompat.EDGE_RIGHT)
+            }
             onBack()
-        } catch (_: CancellationException) {
             backProgress = 0f
+        } catch (cancel: CancellationException) {
+            // The canceled input coroutine cannot drive the spring. The page's scope can,
+            // and is canceled automatically on real dismissal.
+            if (reduceNow) backProgress = 0f
+            else if (backProgress != 0f) returning = scope.launch {
+                animate(backProgress, 0f, animationSpec = spring(dampingRatio = 1f,
+                    stiffness = 650f, visibilityThreshold = .0015f)) { p, _ -> backProgress = p }
+            }
+            throw cancel
         }
     }
 
@@ -136,16 +179,16 @@ fun AppPage(
         label = "appPageBottomVeil"
     )
 
-    DshBackdrop(
+    AppPageBackdrop(sharedBackdrop,
         modifier = modifier
             .fillMaxSize()
             .graphicsLayer {
-                if (!reduced && backProgress > 0f) {
+                if (!reduced && backProgress != 0f) {
                     translationX = 40.dp.toPx() * backProgress
-                    val s = 1f - 0.05f * backProgress
+                    val s = 1f - 0.05f * abs(backProgress)
                     scaleX = s
                     scaleY = s
-                    alpha = 1f - 0.18f * backProgress
+                    alpha = 1f - 0.18f * abs(backProgress)
                 }
             }
             .semantics { isTraversalGroup = true }
@@ -156,7 +199,7 @@ fun AppPage(
         // longest. It was never wired to anything: the back-swipe visual below is
         // driven by PredictiveBackHandler, not by this gesture detector.
     ) {
-        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        BoxWithConstraints(modifier = Modifier.fillMaxSize().then(contentMotion)) {
             val (startInset, endInset) = rememberSafeSideInsets(maxWidth)
 
             LazyColumn(
@@ -165,11 +208,11 @@ fun AppPage(
                 contentPadding = PaddingValues(
                     start = startInset,
                     end = endInset,
-                    top = topReserved,
+                    top = topReserved + if (compactHeader) 12.dp else 0.dp,
                     bottom = contentBottom + 44.dp
                 )
             ) {
-                item(key = "__app_page_header__") {
+                if (hero != null) item(key = "__app_page_header__") {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -185,22 +228,7 @@ fun AppPage(
                                 alpha = headerAlpha
                             }
                     ) {
-                        if (hero != null) {
-                            hero()
-                        } else {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(start = 24.dp, top = 6.dp, end = 24.dp, bottom = 20.dp)
-                            ) {
-                                Text(
-                                    text = title,
-                                    style = MaterialTheme.typography.headlineLarge,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    modifier = Modifier.semantics { heading() }
-                                )
-                            }
-                        }
+                        hero()
                     }
                 }
 
@@ -252,12 +280,23 @@ fun AppPage(
                     modifier = Modifier
                         .weight(1f)
                         .padding(horizontal = 8.dp),
-                    contentAlignment = Alignment.Center
+                    contentAlignment = if (compactHeader) Alignment.CenterStart else Alignment.Center
                 ) {
-                    if (barTitleProgress > 0.01f) {
+                    if (compactHeader) {
+                        // Original Mist detail pages use one permanent title/back row,
+                        // not a second oversized heading below the floating back button.
+                        Text(
+                            text = title,
+                            style = MaterialTheme.typography.titleLarge.copy(fontSize = 22.sp, lineHeight = 28.sp),
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.semantics { heading() }
+                        )
+                    } else if (barTitleProgress > 0.01f) {
                         GlassSurface(
                             tier = GlassTier.Chrome,
-                            stadium = true,
+                            shape = AppShape.radiusMd,
                             contentPadding = PaddingValues(horizontal = 18.dp, vertical = 9.dp),
                             modifier = Modifier.graphicsLayer {
                                 alpha = barTitleProgress
@@ -277,7 +316,7 @@ fun AppPage(
                 }
 
                 Box(
-                    modifier = Modifier.sizeIn(minWidth = 48.dp),
+                    modifier = if (compactHeader) Modifier else Modifier.sizeIn(minWidth = 48.dp),
                     contentAlignment = Alignment.CenterEnd
                 ) {
                     Row(

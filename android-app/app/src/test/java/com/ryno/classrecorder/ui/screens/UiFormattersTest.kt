@@ -36,7 +36,7 @@ class UiFormattersTest {
             template = "{class} - {room} - {teacher}",
             dateFormat = "yyyy-MM-dd"
         )
-        assertEquals("Intro to Algorithms - Room 204 - Instructor.m4a", out)
+        assertEquals("Intro to Algorithms - Room 204 - Teacher.m4a", out)
     }
 
     @Test

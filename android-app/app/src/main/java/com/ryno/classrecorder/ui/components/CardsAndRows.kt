@@ -102,7 +102,7 @@ fun QuietTagPill(
     val baseStyle = MaterialTheme.typography.labelMedium
     Box(
         modifier = modifier
-            .clip(CircleShape)
+            .clip(AppShape.radiusXs)
             .background(
                 scheme.onSurface.copy(alpha = if (surfaces.darkTheme) 0.085f else 0.06f)
             )
@@ -315,7 +315,7 @@ fun OverviewGlyph(
     Box(
         modifier = modifier
             .size(52.dp)
-            .clip(CircleShape)
+            .clip(AppShape.radiusLg)
             .background(bg),
         contentAlignment = Alignment.Center
     ) {
@@ -329,7 +329,7 @@ fun OverviewGlyph(
 }
 
 /**
- * 32dp circular identity-tinted disc for settings and list rows.
+ * Rounded 40dp glyph tile. Settings share a quiet tint; course identities keep their color.
  */
 @Composable
 fun SettingsIcon(
@@ -343,12 +343,12 @@ fun SettingsIcon(
     val (bg, fg) = when {
         danger -> dsh.dangerContainer to dsh.onDangerContainer
         identityKey != null -> dsh.identityPair(identityKey)
-        else -> dsh.identityAt(tintSlot)
+        else -> MaterialTheme.colorScheme.primary.copy(alpha = 0.075f) to MaterialTheme.colorScheme.primary
     }
     Box(
         modifier = modifier
-            .size(32.dp)
-            .clip(CircleShape)
+            .size(40.dp)
+            .clip(AppShape.radiusMd)
             .background(bg),
         contentAlignment = Alignment.Center
     ) {
@@ -382,7 +382,7 @@ fun ListPageCard(
     title: String? = null,
     trailingTitle: String? = null,
     footer: String? = null,
-    contentPadding: PaddingValues = PaddingValues(vertical = 4.dp),
+    contentPadding: PaddingValues = PaddingValues(0.dp),
     content: @Composable ColumnScope.() -> Unit
 ) {
     val dsh = ClassRecorderTheme.dshColors
@@ -460,11 +460,13 @@ fun ListPageRow(
     onClick: (() -> Unit)? = null,
     showChevron: Boolean = onClick != null && trailing == null,
     role: Role = Role.Button,
-    titleStyle: TextStyle? = null
+    titleStyle: TextStyle? = null,
+    iconTint: Color? = null,
+    subtitleMaxLines: Int = 2
 ) {
     val scheme = MaterialTheme.colorScheme
     val dsh = ClassRecorderTheme.dshColors
-    val minHeight = if (!subtitle.isNullOrBlank()) 64.dp else 52.dp
+    val minHeight = if (!subtitle.isNullOrBlank()) 68.dp else 56.dp
     val interactionSource = remember { MutableInteractionSource() }
 
     val clickMod = if (onClick != null) {
@@ -483,15 +485,15 @@ fun ListPageRow(
             .then(clickMod)
             .padding(
                 start = 16.dp,
-                top = 10.dp,
+                top = 11.dp,
                 end = if (showChevron || trailing != null) 12.dp else 16.dp,
-                bottom = 10.dp
+                bottom = 11.dp
             ),
         verticalAlignment = Alignment.CenterVertically
     ) {
         if (leading != null || icon != null) {
             Box(
-                modifier = Modifier.width(32.dp),
+                modifier = Modifier.width(40.dp),
                 contentAlignment = Alignment.Center
             ) {
                 if (leading != null) {
@@ -501,20 +503,20 @@ fun ListPageRow(
                         imageVector = icon,
                         contentDescription = null,
                         modifier = Modifier.size(20.dp),
-                        tint = scheme.onSurfaceVariant
+                        tint = iconTint ?: if (onClick != null) scheme.primary else scheme.onSurfaceVariant
                     )
                 }
             }
-            Spacer(Modifier.width(12.dp))
+            Spacer(Modifier.width(14.dp))
         }
 
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = title,
                 style = titleStyle ?: MaterialTheme.typography.bodyLarge.copy(
-                    fontSize = 15.sp,
-                    lineHeight = 21.sp,
-                    fontWeight = FontWeight.Normal
+                    fontSize = 16.sp,
+                    lineHeight = 22.sp,
+                    fontWeight = FontWeight.SemiBold
                 ),
                 color = scheme.onSurface,
                 maxLines = 2,
@@ -524,9 +526,9 @@ fun ListPageRow(
                 Spacer(Modifier.height(2.dp))
                 Text(
                     text = subtitle,
-                    style = MaterialTheme.typography.bodySmall.tabular(),
+                    style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp, lineHeight = 19.sp).tabular(),
                     color = dsh.textTertiary,
-                    maxLines = 2,
+                    maxLines = subtitleMaxLines,
                     overflow = TextOverflow.Ellipsis
                 )
             }
@@ -565,30 +567,27 @@ fun SettingsSwitchTile(
     leading: (@Composable () -> Unit)? = null
 ) {
     val haptics = LocalHapticFeedback.current
-    val toggleModifier = if (onCheckedChange != null) {
-        modifier.toggleable(
-            value = checked,
-            role = Role.Switch,
-            onValueChange = { next ->
-                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                onCheckedChange(next)
-            }
-        )
-    } else modifier
+    val toggleModifier = modifier.toggleable(
+        value = checked,
+        enabled = onCheckedChange != null,
+        role = Role.Switch,
+        onValueChange = { next ->
+            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            onCheckedChange?.invoke(next)
+        }
+    )
 
     ListPageRow(
         title = title,
         subtitle = subtitle,
+        // A switch must not hide the effects of turning it on at larger text sizes.
+        subtitleMaxLines = Int.MAX_VALUE,
         modifier = toggleModifier,
         leading = leading,
         onClick = null,
         showChevron = false,
         trailing = {
-            Switch(
-                checked = checked,
-                onCheckedChange = null,
-                colors = dshSwitchColors()
-            )
+            MistSwitchImpl(checked, onCheckedChange, Modifier, onCheckedChange != null, ownsTap = false)
         }
     )
 }
@@ -842,7 +841,7 @@ fun EmptyView(
 }
 
 /**
- * Primary stadium action button with DSH Go press-scale spring and >= 48dp hit height.
+ * Primary rounded-rectangle action with a press spring and >= 48dp hit height.
  */
 @Composable
 fun DshPrimaryButton(
@@ -852,7 +851,8 @@ fun DshPrimaryButton(
     icon: ImageVector? = null,
     enabled: Boolean = true,
     danger: Boolean = false,
-    minHeight: Dp = 48.dp
+    minHeight: Dp = 48.dp,
+    labelMaxLines: Int = 1
 ) {
     val scheme = MaterialTheme.colorScheme
     val dsh = ClassRecorderTheme.dshColors
@@ -882,17 +882,14 @@ fun DshPrimaryButton(
                 scaleY = scale
             }
             .defaultMinSize(minHeight = minHeight)
-            .clip(CircleShape)
+            .clip(AppShape.radiusMd)
             .background(bg)
-            .then(
-                if (enabled) {
-                    Modifier.clickable(
-                        interactionSource = interactionSource,
-                        indication = ripple(),
-                        role = Role.Button,
-                        onClick = onClick
-                    )
-                } else Modifier
+            .clickable(
+                enabled = enabled,
+                interactionSource = interactionSource,
+                indication = ripple(),
+                role = Role.Button,
+                onClick = onClick
             )
             .padding(horizontal = 20.dp, vertical = 10.dp),
         horizontalArrangement = Arrangement.Center,
@@ -911,14 +908,15 @@ fun DshPrimaryButton(
             text = label,
             style = MaterialTheme.typography.labelLarge.tabular(),
             color = fg,
-            maxLines = 1,
+            maxLines = labelMaxLines,
+            textAlign = TextAlign.Center,
             overflow = TextOverflow.Ellipsis
         )
     }
 }
 
 /**
- * Quiet Pill-tier stadium secondary button with >= 48dp touch height.
+ * Low-emphasis rounded-rectangle secondary button with >= 48dp touch height.
  */
 @Composable
 fun DshSecondaryButton(
@@ -928,7 +926,8 @@ fun DshSecondaryButton(
     icon: ImageVector? = null,
     enabled: Boolean = true,
     danger: Boolean = false,
-    minHeight: Dp = 48.dp
+    minHeight: Dp = 48.dp,
+    labelMaxLines: Int = 1
 ) {
     val scheme = MaterialTheme.colorScheme
     val dsh = ClassRecorderTheme.dshColors
@@ -940,7 +939,7 @@ fun DshSecondaryButton(
     GlassSurface(
         modifier = modifier.defaultMinSize(minHeight = minHeight),
         tier = GlassTier.Pill,
-        stadium = true,
+        shape = AppShape.radiusMd,
         enabled = enabled,
         onClick = onClick,
         contentPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp)
@@ -963,7 +962,8 @@ fun DshSecondaryButton(
                 text = label,
                 style = MaterialTheme.typography.labelLarge.tabular(),
                 color = fg,
-                maxLines = 1,
+                maxLines = labelMaxLines,
+                textAlign = TextAlign.Center,
                 overflow = TextOverflow.Ellipsis
             )
         }

@@ -123,7 +123,7 @@ fun GlassSurface(
             GlassTier.Chrome -> AppShape.radiusXl
             GlassTier.Sheet -> AppShape.sheetTop
             GlassTier.Card -> AppShape.radiusLg
-            GlassTier.Pill -> AppShape.pill
+            GlassTier.Pill -> AppShape.radiusMd
         }
     }
 
@@ -189,8 +189,9 @@ fun GlassSurface(
         label = "glassPressScale"
     )
 
-    val clickModifier = if (enabled && onClick != null) {
+    val clickModifier = if (onClick != null) {
         Modifier.clickable(
+            enabled = enabled,
             interactionSource = interactionSource,
             indication = ripple(),
             role = role,

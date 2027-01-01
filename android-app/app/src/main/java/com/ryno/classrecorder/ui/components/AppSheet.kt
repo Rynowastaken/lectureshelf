@@ -4,6 +4,8 @@ import android.os.Build
 import android.view.WindowManager
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -18,9 +20,8 @@ import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.union
-import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
@@ -38,13 +39,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogWindowProvider
 import com.ryno.classrecorder.ui.theme.AppShape
 import com.ryno.classrecorder.ui.theme.AppSpace
@@ -110,11 +115,24 @@ fun AppSheet(
             }
         }
 
+        // Material anchors the sheet from its measured height. Keep that measurement
+        // independent of the offset/insets consumed by the moving sheet: otherwise
+        // relayout can change the expanded anchor again even when the sheet is idle.
+        val topInset = with(density) { WindowInsets.statusBars.getTop(this).toDp() }
+        // ModalBottomSheet already reduces its available space for the IME.
+        // Adding the keyboard height here again leaves a second keyboard-sized
+        // empty area inside the sheet. Preserve the stable navigation-bar inset
+        // when the IME is hidden without feeding animated sheet offsets back in.
+        val bottomInset = with(density) {
+            if (WindowInsets.ime.getBottom(this) > 0) 0.dp
+            else WindowInsets.navigationBars.getBottom(this).toDp()
+        }
+        val maxSheetHeight = (LocalConfiguration.current.screenHeightDp.dp - topInset).coerceAtLeast(1.dp)
         CompositionLocalProvider(LocalWindowBlurActive provides windowBlurReady) {
             GlassSurface(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .statusBarsPadding(),
+                    .heightIn(max = maxSheetHeight),
                 tier = GlassTier.Sheet,
                 shape = AppShape.sheetTop
             ) {
@@ -123,8 +141,7 @@ fun AppSheet(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime))
-                            .padding(start = startInset, end = endInset, bottom = 16.dp)
+                            .padding(start = startInset, end = endInset, bottom = bottomInset + 16.dp)
                     ) {
                         SheetDragHandle(onDismiss = onDismiss)
                         if (!title.isNullOrBlank()) {
@@ -157,36 +174,58 @@ fun DshConfirmSheet(
         title = title
     ) {
         Column(
+            // In landscape, split-screen or large text the warning may fill the
+            // remaining sheet height. Keep Cancel and Confirm reachable.
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = AppSpace.sheetGutter),
             verticalArrangement = Arrangement.spacedBy(18.dp)
         ) {
             Text(
                 text = message,
-                style = MaterialTheme.typography.bodyMedium,
+                style = MaterialTheme.typography.bodyMedium.copy(fontSize = 15.sp, lineHeight = 21.sp),
                 color = dsh.textTertiary
             )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                DshSecondaryButton(
-                    label = cancelLabel,
-                    onClick = onDismiss,
-                    modifier = Modifier.weight(1f)
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                val density = LocalDensity.current
+                val measurer = rememberTextMeasurer()
+                val labelStyle = MaterialTheme.typography.labelLarge.tabular()
+                val gap = 10.dp
+                val cancelWidth = measurer.measure(cancelLabel, style = labelStyle, maxLines = 1, softWrap = false).size.width +
+                    with(density) { 36.dp.toPx() }
+                val confirmWidth = measurer.measure(confirmLabel, style = labelStyle, maxLines = 1, softWrap = false).size.width +
+                    with(density) { 40.dp.toPx() }
+                val fitsInRow = confirmActionsFitInRow(
+                    availableWidth = with(density) { maxWidth.toPx() },
+                    gap = with(density) { gap.toPx() },
+                    cancelWidth = cancelWidth,
+                    confirmWidth = confirmWidth
                 )
-                DshPrimaryButton(
-                    label = confirmLabel,
-                    danger = danger,
-                    onClick = onConfirm,
-                    modifier = Modifier.weight(1f)
-                )
+                if (fitsInRow) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(gap)) {
+                        DshSecondaryButton(cancelLabel, onDismiss, Modifier.weight(1f))
+                        DshPrimaryButton(confirmLabel, onConfirm, Modifier.weight(1f), danger = danger)
+                    }
+                } else {
+                    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(gap)) {
+                        DshSecondaryButton(cancelLabel, onDismiss, Modifier.fillMaxWidth(), labelMaxLines = 2)
+                        DshPrimaryButton(confirmLabel, onConfirm, Modifier.fillMaxWidth(), danger = danger, labelMaxLines = 2)
+                    }
+                }
             }
             Spacer(Modifier.height(2.dp))
         }
     }
 }
+
+/** Equal-width actions retain their full labels whenever the row fits. */
+internal fun confirmActionsFitInRow(
+    availableWidth: Float,
+    gap: Float,
+    cancelWidth: Float,
+    confirmWidth: Float
+): Boolean = (availableWidth - gap) / 2f >= maxOf(cancelWidth, confirmWidth)
 
 @Composable
 private fun SheetDragHandle(onDismiss: () -> Unit) {
@@ -194,7 +233,8 @@ private fun SheetDragHandle(onDismiss: () -> Unit) {
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(48.dp)
+            .height(24.dp)
+            .semantics { contentDescription = "Close sheet" }
             .clickable(
                 role = Role.Button,
                 onClickLabel = "Close sheet",
@@ -225,9 +265,9 @@ private fun SheetHeader(title: String) {
     ) {
         Text(
             text = title,
-            style = MaterialTheme.typography.titleLarge,
+            style = MaterialTheme.typography.titleLarge.copy(fontSize = 21.sp, lineHeight = 26.sp),
             color = MaterialTheme.colorScheme.onSurface,
-            maxLines = 1,
+            maxLines = 2,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier
                 .weight(1f)

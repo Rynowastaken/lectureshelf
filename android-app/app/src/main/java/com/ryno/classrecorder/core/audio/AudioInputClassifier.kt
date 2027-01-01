@@ -185,7 +185,7 @@ object AudioInputClassifier {
                     aliasIds = group.aliasIds,
                     category = AudioInputCategory.BLUETOOTH_SCO,
                     baseName = usableName ?: "Bluetooth headset",
-                    detailLabel = "Bluetooth SCO",
+                    detailLabel = "Bluetooth classic audio (SCO)",
                     subRank = 1
                 )
             }

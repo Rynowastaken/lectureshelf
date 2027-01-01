@@ -443,7 +443,7 @@ git -C /home/ryno/project/class-recorder commit -m "feat(ui): add DSH Go Playbac
 
 - [ ] **Step 1: Boot Android emulator (if no device attached), install `.uitest` APK, and capture batched screenshots**
 
-Check `adb devices`; if empty, list AVDs with `/home/ryno/Android/Sdk/emulator/emulator -list-avds` and launch headless/windowed AVD in background, wait for `sys.boot_completed == 1`, install `app/build/outputs/apk/classrecorderTest/debug/app-classrecorderTest-debug.apk` (`com.ryno.classrecorder.uitest`), grant `RECORD_AUDIO` + `POST_NOTIFICATIONS`, sync `https://uni-campus-app.pages.dev/s/qVaaFS5A` (or seed via MCP `:8765`), and capture settled screenshots into `/home/ryno/project/class-recorder/.impeccable/review/` across:
+Check `adb devices`; if empty, list AVDs with `/home/ryno/Android/Sdk/emulator/emulator -list-avds` and launch headless/windowed AVD in background, wait for `sys.boot_completed == 1`, install `app/build/outputs/apk/classrecorderTest/debug/app-classrecorderTest-debug.apk` (`com.ryno.classrecorder.uitest`), grant `RECORD_AUDIO` + `POST_NOTIFICATIONS`, sync `https://uni-campus-app.pages.dev/s/DEMO1234` (or seed via MCP `:8765`), and capture settled screenshots into `/home/ryno/project/class-recorder/.impeccable/review/` across:
 - Dark Mist: `Record` (idle & live), `Schedule`, `Library`, `Playback`, `Settings`
 - Light Mist + alternate accent (`Daiqing` / `Dusk`): `Record`, `Settings`
 - `adb shell settings put system font_scale 1.3`: `Record`, `Schedule`, `Settings` (always read original `uimode` and `font_scale` first and restore them immediately after capture).

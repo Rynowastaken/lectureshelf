@@ -32,7 +32,6 @@ object CustomBackground {
     private const val MAX_EDGE = 1440
     private const val BLUR_MAX_EDGE = 480
     private const val JPEG_QUALITY = 88
-    private const val MAX_SOURCE_BYTES = 25L * 1024L * 1024L // 25 MiB
 
     private fun dir(context: Context): File =
         File(context.filesDir, DIR).apply { if (!exists()) mkdirs() }
@@ -43,6 +42,7 @@ object CustomBackground {
      * Copy [uri] into app storage, replacing any existing background.
      * Returns the stored path, or null when the image could not be decoded.
      */
+    @Synchronized
     fun save(context: Context, uri: Uri): String? {
         val parentDir = dir(context)
         var sourceTemp: File? = null
@@ -57,12 +57,7 @@ object CustomBackground {
             // Decode bounds first so a huge image is never fully allocated.
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeFile(sourceTemp.absolutePath, bounds)
-            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-
-            var scale = 1
-            while (bounds.outWidth / scale > MAX_EDGE || bounds.outHeight / scale > MAX_EDGE) {
-                scale *= 2
-            }
+            val scale = PhotoImportPolicy.sampleSize(bounds.outWidth, bounds.outHeight, MAX_EDGE) ?: return null
 
             decoded = BitmapFactory.decodeFile(
                 sourceTemp.absolutePath,
@@ -76,6 +71,7 @@ object CustomBackground {
                 decoded = null
             }
 
+            val accent = extractPhotoAccent(oriented)
             val compressed = FileOutputStream(outTmp).use { stream ->
                 val ok = oriented.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, stream)
                 if (ok) {
@@ -103,6 +99,7 @@ object CustomBackground {
                     StandardCopyOption.REPLACE_EXISTING
                 )
             }
+            AppearancePreferences.savePhoto(context, out.absolutePath, accent, match = true)
             out.absolutePath
         } catch (_: Throwable) {
             runCatching { outTmp.delete() }
@@ -120,6 +117,34 @@ object CustomBackground {
         }
     }
 
+    /** Tiny bounded sample; extraction never allocates a pixel array at the source image size. */
+    private fun extractPhotoAccent(bitmap: Bitmap): Int {
+        val samples = IntArray(32 * 32)
+        for (y in 0 until 32) for (x in 0 until 32) {
+            samples[y * 32 + x] = bitmap.getPixel(
+                ((x + 0.5f) * bitmap.width / 32).toInt().coerceAtMost(bitmap.width - 1),
+                ((y + 0.5f) * bitmap.height / 32).toInt().coerceAtMost(bitmap.height - 1)
+            )
+        }
+        return PhotoPalette.seed(samples)
+    }
+
+    /** Loads an app-owned thumbnail on IO; also upgrades pre-photo-palette backgrounds. */
+    @Synchronized
+    fun thumbnail(context: Context): ImageBitmap? {
+        val path = AppearancePreferences.loadBackgroundPath(context) ?: return null
+        if (File(path).length() !in 1..PhotoImportPolicy.MAX_SOURCE_BYTES) return null
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(path, bounds)
+        val sample = PhotoImportPolicy.sampleSize(bounds.outWidth, bounds.outHeight, 240) ?: return null
+        val bitmap = BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })
+            ?: return null
+        if (AppearancePreferences.loadPhotoAccentArgb(context) == null) {
+            AppearancePreferences.savePhoto(context, path, extractPhotoAccent(bitmap))
+        }
+        return bitmap.asImageBitmap()
+    }
+
     private fun copyUriToTempFile(context: Context, uri: Uri, parentDir: File): File? {
         val tempFile = File.createTempFile("custom_bg_src_", ".tmp", parentDir)
         var succeeded = false
@@ -127,17 +152,7 @@ object CustomBackground {
             val input = context.contentResolver.openInputStream(uri) ?: return null
             input.use { src ->
                 FileOutputStream(tempFile).use { dst ->
-                    val buffer = ByteArray(16 * 1024)
-                    var total = 0L
-                    while (true) {
-                        val n = src.read(buffer)
-                        if (n < 0) break
-                        total += n
-                        if (total > MAX_SOURCE_BYTES) {
-                            return null
-                        }
-                        dst.write(buffer, 0, n)
-                    }
+                    if (!PhotoImportPolicy.copyBounded(src, dst)) return null
                     dst.flush()
                 }
             }
@@ -200,16 +215,11 @@ object CustomBackground {
         if (!AppearancePreferences.isInsideBackgroundDir(context, backgroundFile)) return null
         if (!backgroundFile.isFile || !backgroundFile.canRead()) return null
         val fileLength = backgroundFile.length()
-        if (fileLength <= 0L || fileLength > MAX_SOURCE_BYTES) return null
+        if (fileLength <= 0L || fileLength > PhotoImportPolicy.MAX_SOURCE_BYTES) return null
 
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         runCatching { BitmapFactory.decodeFile(backgroundFile.absolutePath, bounds) }
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-
-        var scale = 1
-        while (bounds.outWidth / scale > MAX_EDGE || bounds.outHeight / scale > MAX_EDGE) {
-            scale *= 2
-        }
+        val scale = PhotoImportPolicy.sampleSize(bounds.outWidth, bounds.outHeight, MAX_EDGE) ?: return null
 
         val bitmap = runCatching {
             BitmapFactory.decodeFile(
@@ -340,6 +350,7 @@ object CustomBackground {
     }
 
     /** Delete the stored image and clear the preference. */
+    @Synchronized
     fun clear(context: Context) {
         runCatching { file(context).delete() }
         AppearancePreferences.saveBackgroundPath(context, null)

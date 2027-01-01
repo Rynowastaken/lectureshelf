@@ -1,8 +1,12 @@
 package com.ryno.classrecorder.ui.theme
 
 import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.view.Window
 import android.os.Build
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -16,6 +20,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
+import com.ryno.classrecorder.ui.AppearancePreferences
+import com.ryno.classrecorder.ui.CustomBackgroundRevision
 import com.ryno.classrecorder.ui.DshThemeMode
 
 val LocalDshSurfaces = staticCompositionLocalOf { DshSurfaces.dark(AppAccent.Mist) }
@@ -30,6 +36,14 @@ val LocalMonoTypography = staticCompositionLocalOf { DshMonoTypography }
 fun resolveAppAccent(accentId: String): AppAccent {
     val context = LocalContext.current
     val configuration = LocalConfiguration.current
+    if (accentId == AppearancePreferences.PHOTO_ACCENT_ID) {
+        val revision = CustomBackgroundRevision.value
+        return remember(context, revision) {
+            AppearancePreferences.loadPhotoAccentArgb(context)?.let {
+                AppAccent.derive(Color(it), id = AppearancePreferences.PHOTO_ACCENT_ID, label = "Photo")
+            } ?: AppAccent.Mist
+        }
+    }
     if (accentId == AppAccent.WALLPAPER_ID && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         val rawArgb = remember(context, configuration) {
             runCatching { ContextCompat.getColor(context, android.R.color.system_accent1_500) }
@@ -42,10 +56,26 @@ fun resolveAppAccent(accentId: String): AppAccent {
     return AppAccent.preset(accentId)
 }
 
+/** Change only icon appearance, leaving edge-to-edge insets and colors intact. */
+internal fun applyThemeSystemBars(window: Window, isDark: Boolean) {
+    WindowCompat.getInsetsController(window, window.decorView).apply {
+        isAppearanceLightStatusBars = !isDark
+        isAppearanceLightNavigationBars = !isDark
+    }
+}
+
+/** Compose hosts may use a ContextThemeWrapper rather than expose the Activity directly. */
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> if (baseContext === this) null else baseContext.findActivity()
+    else -> null
+}
+
 @Composable
 fun ClassRecorderTheme(
     themeMode: DshThemeMode = DshThemeMode.SYSTEM,
     accentId: String = AppAccent.Mist.id,
+    systemBarsWindow: Window? = null,
     content: @Composable () -> Unit
 ) {
     val systemDark = isSystemInDarkTheme()
@@ -72,11 +102,10 @@ fun ClassRecorderTheme(
     val view = LocalView.current
     if (!view.isInEditMode) {
         SideEffect {
-            val window = (view.context as? Activity)?.window ?: return@SideEffect
-            WindowCompat.getInsetsController(window, view).apply {
-                isAppearanceLightStatusBars = !isDark
-                isAppearanceLightNavigationBars = !isDark
-            }
+            val window = systemBarsWindow ?: view.context.findActivity()?.window ?: return@SideEffect
+            // Set appearance on the Activity decor rather than an inner Compose view:
+            // explicit app theme can differ from the OS theme selected by enableEdgeToEdge.
+            applyThemeSystemBars(window, isDark)
         }
     }
 
@@ -89,9 +118,15 @@ fun ClassRecorderTheme(
         MaterialTheme(
             colorScheme = colorScheme,
             typography = DshTypography,
-            shapes = DshMaterialShapes,
-            content = content
-        )
+            shapes = DshMaterialShapes
+        ) {
+            // DshBackdrop is a Box, not a Material Surface. Unstyled Text and Icon
+            // outside glass cards otherwise inherit Material3's black default in dark mode.
+            // Use the active theme's foreground, regardless of the selected accent or wallpaper.
+            CompositionLocalProvider(LocalContentColor provides colorScheme.onSurface) {
+                content()
+            }
+        }
     }
 }
 

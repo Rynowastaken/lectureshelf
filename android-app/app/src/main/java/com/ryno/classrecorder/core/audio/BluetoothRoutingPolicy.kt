@@ -47,10 +47,10 @@ object BluetoothRoutingPolicy {
         }
         // API 29-30: BLE_HEADSET does not exist; only SCO is supported.
         if (targetDevice.deviceType == AudioDeviceTypes.TYPE_BLE_HEADSET) {
-            return BtRoutingDecision.FallbackUnsupported(targetDevice, "BLE Audio requires Android 12+")
+            return BtRoutingDecision.FallbackUnsupported(targetDevice, "Bluetooth LE Audio isn't supported on this Android version.")
         }
         if (!isScoAvailableOffCall) {
-            return BtRoutingDecision.FallbackUnsupported(targetDevice, "Bluetooth SCO unavailable off-call")
+            return BtRoutingDecision.FallbackUnsupported(targetDevice, "Bluetooth headset microphone isn't available outside calls.")
         }
         return BtRoutingDecision.UseLegacyScoApi29To30(targetDevice)
     }

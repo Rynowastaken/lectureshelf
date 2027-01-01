@@ -129,7 +129,8 @@ fun DshBackdrop(
     // Re-derives the blurred bitmap whenever the photo OR the slider changes.
     // Debounced in the UI (onValueChangeFinished) so dragging does not decode a
     // fresh bitmap on every pixel of travel.
-    LaunchedEffect(preferenceKey) {
+    // A replacement photo has the same path and blur, but different bytes.
+    LaunchedEffect(context, revision, preferenceKey) {
         val (_, strength) = preferenceKey
         customImage = withContext(Dispatchers.IO) {
             CustomBackground.load(context, strength)

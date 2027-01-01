@@ -11,6 +11,8 @@ object AppearancePreferences {
     private const val PREFS_NAME = "dsh_appearance"
     private const val KEY_THEME_MODE = "theme_mode"
     private const val KEY_ACCENT_ID = "accent_id"
+    const val PHOTO_ACCENT_ID = "photo"
+    private const val KEY_PHOTO_ARGB = "photo_accent_argb"
     private const val KEY_LAST_PRESET_ID = "last_preset_id"
 
     /**
@@ -75,7 +77,7 @@ object AppearancePreferences {
     }
 
     private val presetIds: Set<String> = AppAccent.presets.map { it.id }.toSet()
-    private val validAccentIds: Set<String> = presetIds + AppAccent.WALLPAPER_ID
+    private val validAccentIds: Set<String> = presetIds + AppAccent.WALLPAPER_ID + PHOTO_ACCENT_ID
 
     fun parseThemeMode(raw: String?): DshThemeMode {
         val cleaned = raw?.trim()?.uppercase().orEmpty()
@@ -91,6 +93,9 @@ object AppearancePreferences {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val mode = parseThemeMode(safeGetString(prefs, KEY_THEME_MODE))
         val accentId = parseAccentId(safeGetString(prefs, KEY_ACCENT_ID))
+        if (accentId == PHOTO_ACCENT_ID && loadBackgroundPath(context) == null) {
+            return mode to loadLastPresetId(context)
+        }
         return mode to accentId
     }
 
@@ -131,10 +136,32 @@ object AppearancePreferences {
         return runCatching { file.canonicalPath }.getOrNull()
     }
 
+    fun loadPhotoAccentArgb(context: Context): Int? {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (!prefs.contains(KEY_PHOTO_ARGB)) return null
+        return runCatching { prefs.getInt(KEY_PHOTO_ARGB, 0) }.getOrNull()
+    }
+
+    /** Commit both metadata fields only after the owned image has been replaced successfully. */
+    internal fun savePhoto(context: Context, path: String, accentArgb: Int, match: Boolean = false) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putString(KEY_BACKGROUND_PATH, path).putInt(KEY_PHOTO_ARGB, accentArgb)
+            .apply { if (match) putString(KEY_ACCENT_ID, PHOTO_ACCENT_ID) }.apply()
+    }
+
     fun saveBackgroundPath(context: Context, path: String?) {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
-            .apply { if (path == null) remove(KEY_BACKGROUND_PATH) else putString(KEY_BACKGROUND_PATH, path) }
+            .apply {
+                if (path == null) {
+                    remove(KEY_BACKGROUND_PATH)
+                    remove(KEY_PHOTO_ARGB)
+                    val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    if (safeGetString(prefs, KEY_ACCENT_ID) == PHOTO_ACCENT_ID) {
+                        putString(KEY_ACCENT_ID, loadLastPresetId(context))
+                    }
+                } else putString(KEY_BACKGROUND_PATH, path)
+            }
             .apply()
     }
 }

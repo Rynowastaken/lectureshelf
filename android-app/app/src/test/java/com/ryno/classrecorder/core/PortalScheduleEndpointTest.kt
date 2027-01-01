@@ -52,4 +52,36 @@ class PortalScheduleEndpointTest {
         assertNull(endpoint.identityHost("https://accounts.google.com/o/oauth2/auth"))
         assertNull(PortalScheduleEndpoint.parse("another.example.com")!!.identityHost("https://discord.com/login"))
     }
+    @Test
+    fun discordPushAllowsOnlyExactIssuerNavigationForPersonalPortal() {
+        val portal = PortalScheduleEndpoint.parse("ep.rynowastaken.me")!!
+        val issuer = "discord-access-oidc-pilot.rynowastaken.workers.dev"
+        assertEquals(issuer, portal.identityHost("https://$issuer/api/auth/oauth2/authorize?state=example"))
+        assertEquals(issuer, portal.identityHost("https://$issuer:443/approval?sig=example"))
+        for (url in listOf(
+            "https://$issuer/approval/start", "https://$issuer/approval/finish",
+            "https://$issuer/api/auth/oauth2/token", "https://$issuer/approval/other",
+            "https://$issuer/approval%2Fother", "https://$issuer.evil.example/approval",
+            "http://$issuer/approval", "https://$issuer:8443/approval",
+            "https://user@$issuer/approval", "https://$issuer/approval#fragment"
+        )) assertNull(url, portal.identityHost(url))
+        assertNull(PortalScheduleEndpoint.parse("other.example.com")!!.identityHost("https://$issuer/approval"))
+        assertNull(PortalScheduleEndpoint.parse("https://ep.rynowastaken.me:8443")!!.identityHost("https://$issuer/approval"))
+        assertNull(portal.identityHost("https://accounts.google.com/o/oauth2/auth"))
+    }
+    @Test
+    fun dashboardRemainsOnTheValidatedOriginAndPort() {
+        val endpoint = PortalScheduleEndpoint.parse("https://portal.example.com:8443")!!
+        assertEquals("https://portal.example.com:8443/", endpoint.dashboardUrl)
+        assertTrue(endpoint.isPortalPage(endpoint.dashboardUrl))
+        assertFalse(endpoint.isTimetablePage(endpoint.dashboardUrl))
+    }
+
+    @Test
+    fun rawTimetableErrorsUseNativeRecovery() {
+        assertEquals(PortalTimetableIssue.LOGIN_REQUIRED, PortalTimetableIssue.fromResponse("EPORTAL_LOGIN_REQUIRED", false))
+        assertEquals(PortalTimetableIssue.LOGIN_REQUIRED, PortalTimetableIssue.fromResponse("EPORTAL_LOGIN_REQUIRED", true))
+        assertEquals(PortalTimetableIssue.INVALID_RESPONSE, PortalTimetableIssue.fromResponse(null, false))
+        assertNull(PortalTimetableIssue.fromResponse(null, true))
+    }
 }

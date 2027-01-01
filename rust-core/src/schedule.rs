@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 
 const EPORTAL_SCHEDULE_PATH: &str = "/api/class-schedule";
 const MAX_SCHEDULE_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_PERIODS: usize = 512;
+const MAX_LABEL_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -29,6 +31,9 @@ pub struct TimeSlotRow {
     pub time: String,
     /// 7 entries: Monday (0) .. Sunday (6)
     pub days: Vec<Option<CourseSlot>>,
+    // Imported JSON is never trusted to set this local-only flag.
+    #[serde(default)]
+    pub manual: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -59,27 +64,12 @@ pub struct CurrentClassMatch {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct KewutongResponse {
-    #[allow(dead_code)]
-    #[serde(default)]
-    status: String,
-    #[serde(default)]
+struct ScheduleEnvelope {
+    #[serde(default, alias = "school_name")]
     school_name: String,
-    #[serde(default)]
-    data: Vec<RawSlotRow>,
-}
-
-#[derive(Debug, Deserialize)]
-struct EportalWrappedResponse {
-    #[serde(default, alias = "schoolName", alias = "school_name")]
-    school_name: String,
-    #[serde(default)]
-    slots: Vec<RawSlotRow>,
-}
-
-#[derive(Debug, Deserialize)]
-struct AisScheduleResponse {
-    periods: Vec<RawSlotRow>,
+    periods: Option<Vec<RawSlotRow>>,
+    slots: Option<Vec<RawSlotRow>>,
+    data: Option<Vec<RawSlotRow>>,
     #[serde(default)]
     stale: bool,
 }
@@ -108,7 +98,7 @@ fn normalize_share_url(parsed: &Url) -> Option<Result<String, String>> {
     let code = rest.split('/').next().unwrap_or("").trim();
     if !is_valid_share_code(code) {
         return Some(Err(
-            "Invalid or missing share code in uni-campus-app URL".to_string(),
+            "Invalid or missing share code in uni-campus-app URL".to_string()
         ));
     }
     Some(Ok(format!(
@@ -168,7 +158,9 @@ pub(crate) fn validate_remote_url(url: &Url, require_https: bool) -> Result<(), 
             IpAddr::V6(v6) => is_forbidden_v6(v6),
         };
         if forbidden {
-            return Err("Schedule URL host is not allowed (private or loopback address)".to_string());
+            return Err(
+                "Schedule URL host is not allowed (private or loopback address)".to_string(),
+            );
         }
         return Ok(());
     }
@@ -217,136 +209,138 @@ pub fn resolve_schedule_source_url(input: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-fn parse_raw_rows(rows: Vec<RawSlotRow>) -> Vec<TimeSlotRow> {
+fn parse_raw_rows(rows: Vec<RawSlotRow>, exact_week: bool) -> Result<Vec<TimeSlotRow>, String> {
+    if rows.is_empty() || rows.len() > MAX_PERIODS {
+        return Err(format!(
+            "Timetable must have between 1 and {MAX_PERIODS} periods"
+        ));
+    }
     rows.into_iter()
-        .map(|row| {
-            let slot_str = match row.slot {
-                serde_json::Value::String(s) => s,
-                serde_json::Value::Number(n) => n.to_string(),
-                other => other.to_string(),
+        .enumerate()
+        .map(|(idx, row)| {
+            // Reject the entire document before replacing the last good timetable.
+            let invalid = || {
+                format!(
+                    "Invalid timetable period {} (check its slot, time and weekdays)",
+                    idx + 1
+                )
             };
+            let slot = match row.slot {
+                serde_json::Value::String(s) => s.trim().to_owned(),
+                serde_json::Value::Number(n) if n.is_u64() || n.is_i64() => n.to_string(),
+                _ => return Err(invalid()),
+            };
+            if slot.is_empty()
+                || slot.len() > 256
+                || row.time.len() > 128
+                || parse_time_range(&row.time).is_none()
+                || !(1..=7).contains(&row.days.len())
+                || (exact_week && row.days.len() != 7)
+            {
+                return Err(invalid());
+            }
             let mut days = Vec::with_capacity(7);
-            for d in row.days.into_iter().take(7) {
-                let parsed = if d.is_object() {
-                    let name = d
-                        .get("name")
-                        .or_else(|| d.get("courseName"))
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .unwrap_or("");
-                    if name.is_empty() {
-                        None
-                    } else {
-                        Some(CourseSlot {
-                            name: name.to_string(),
-                            teacher: d
-                                .get("teacher")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .trim()
-                                .to_string(),
-                            room: d
-                                .get("room")
-                                .or_else(|| d.get("location"))
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .trim()
-                                .to_string(),
-                            color: d
-                                .get("color")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("#6750A4")
-                                .trim()
-                                .to_string(),
-                        })
+            for cell in row.days {
+                let course = match cell {
+                    serde_json::Value::Null => None,
+                    serde_json::Value::String(ref s) if s.trim().is_empty() => None,
+                    serde_json::Value::Object(ref m) if m.is_empty() => None,
+                    serde_json::Value::Object(ref m) => {
+                        let label = |keys: &[&str]| -> Result<Option<&str>, String> {
+                            match keys.iter().find_map(|key| m.get(*key)) {
+                                None | Some(serde_json::Value::Null) => Ok(None),
+                                Some(serde_json::Value::String(s))
+                                    if s.len() <= MAX_LABEL_BYTES =>
+                                {
+                                    Ok(Some(s.trim()))
+                                }
+                                _ => Err(invalid()),
+                            }
+                        };
+                        let name = label(&["name", "courseName"])?.ok_or_else(&invalid)?;
+                        if name.is_empty() {
+                            None
+                        } else {
+                            Some(CourseSlot {
+                                name: name.into(),
+                                teacher: label(&["teacher"])?.unwrap_or("").into(),
+                                room: label(&["room", "location"])?.unwrap_or("").into(),
+                                color: label(&["color"])?.unwrap_or("#6750A4").into(),
+                            })
+                        }
                     }
-                } else {
-                    None
+                    _ => return Err(invalid()),
                 };
-                days.push(parsed);
+                days.push(course);
             }
-            while days.len() < 7 {
-                days.push(None);
-            }
-            TimeSlotRow {
-                slot: slot_str,
-                time: row.time.trim().to_string(),
+            // Legacy exports may omit empty trailing weekdays.
+            days.resize(7, None);
+            Ok(TimeSlotRow {
+                slot,
+                time: row.time.trim().into(),
                 days,
-            }
+                manual: false,
+            })
         })
         .collect()
 }
 
 /// Parses either kewutong/uni-campus-app JSON or Personal-NUTC-Eportal JSON into UnifiedSchedule.
 pub fn parse_schedule_json(raw: &str, source_url: &str) -> Result<UnifiedSchedule, String> {
-    let raw = raw.trim_start_matches('\u{feff}');
-    let now = chrono::Utc::now().timestamp();
-
-    if let Ok(ais) = serde_json::from_str::<AisScheduleResponse>(raw) {
-        if ais.stale {
-            return Err("NUTC ePortal could only return a stale timetable. Refresh it in the portal and try again.".into());
-        }
-        if ais.periods.is_empty()
-            || ais
-                .periods
-                .iter()
-                .any(|row| row.days.len() != 7 || parse_time_range(&row.time).is_none())
-        {
-            return Err("NUTC ePortal returned invalid timetable periods".into());
-        }
-        return Ok(UnifiedSchedule {
-            school_name: "國立臺中科技大學".into(),
-            source_url: source_url.into(),
-            synced_at: now,
-            slots: parse_raw_rows(ais.periods),
-        });
+    if raw.len() > MAX_SCHEDULE_BODY_BYTES {
+        return Err("Timetable JSON exceeds the 2 MiB limit".into());
     }
-
-    if let Ok(ep) = serde_json::from_str::<EportalWrappedResponse>(raw) {
-        if !ep.slots.is_empty() {
-            return Ok(UnifiedSchedule {
-                school_name: if ep.school_name.is_empty() {
-                    "NUTC Eportal".to_string()
+    let raw = raw.trim_start_matches('\u{feff}').trim_start();
+    let invalid = || "Unrecognized schedule JSON format".to_owned();
+    let (school, rows, exact_week) = if raw.starts_with('[') {
+        (
+            "NUTC Eportal".into(),
+            serde_json::from_str::<Vec<RawSlotRow>>(raw).map_err(|_| invalid())?,
+            false,
+        )
+    } else {
+        let doc = serde_json::from_str::<ScheduleEnvelope>(raw).map_err(|_| invalid())?;
+        if let Some(periods) = doc.periods {
+            if doc.stale {
+                return Err("NUTC ePortal could only return a stale timetable. Refresh it in the portal and try again.".into());
+            }
+            ("國立臺中科技大學".into(), periods, true)
+        } else if let Some(rows) = doc.slots {
+            (
+                if doc.school_name.is_empty() {
+                    "NUTC Eportal".into()
                 } else {
-                    ep.school_name
+                    doc.school_name
                 },
-                source_url: source_url.to_string(),
-                synced_at: now,
-                slots: parse_raw_rows(ep.slots),
-            });
-        }
-    }
-
-    if let Ok(kw) = serde_json::from_str::<KewutongResponse>(raw) {
-        if !kw.data.is_empty() {
-            return Ok(UnifiedSchedule {
-                school_name: if kw.school_name.is_empty() {
-                    "國立臺中科技大學".to_string()
+                rows,
+                false,
+            )
+        } else if let Some(rows) = doc.data {
+            (
+                if doc.school_name.is_empty() {
+                    "國立臺中科技大學".into()
                 } else {
-                    kw.school_name
+                    doc.school_name
                 },
-                source_url: source_url.to_string(),
-                synced_at: now,
-                slots: parse_raw_rows(kw.data),
-            });
+                rows,
+                false,
+            )
+        } else {
+            return Err(invalid());
         }
+    };
+    if school.len() > MAX_LABEL_BYTES {
+        return Err("Timetable school name is too long".into());
     }
-
-    if let Ok(rows) = serde_json::from_str::<Vec<RawSlotRow>>(raw) {
-        if !rows.is_empty() {
-            return Ok(UnifiedSchedule {
-                school_name: "NUTC Eportal".to_string(),
-                source_url: source_url.to_string(),
-                synced_at: now,
-                slots: parse_raw_rows(rows),
-            });
-        }
-    }
-
-    Err("Unrecognized schedule JSON format".to_string())
+    Ok(UnifiedSchedule {
+        school_name: school,
+        source_url: source_url.into(),
+        synced_at: chrono::Utc::now().timestamp(),
+        slots: parse_raw_rows(rows, exact_week)?,
+    })
 }
 
-fn parse_time_range(range: &str) -> Option<(NaiveTime, NaiveTime)> {
+pub(crate) fn parse_time_range(range: &str) -> Option<(NaiveTime, NaiveTime)> {
     let normalized = range.replace(['～', '-', '–', '—'], "~");
     let mut parts = normalized.split('~');
     let start_str = parts.next()?.trim();
@@ -356,10 +350,81 @@ fn parse_time_range(range: &str) -> Option<(NaiveTime, NaiveTime)> {
     }
     let start = NaiveTime::parse_from_str(start_str, "%H:%M").ok()?;
     let end = NaiveTime::parse_from_str(end_str, "%H:%M").ok()?;
-    if start > end {
+    if start >= end {
         return None;
     }
     Some((start, end))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManualClassChange {
+    pub slot: Option<String>,
+    #[serde(default)]
+    pub delete: bool,
+    pub weekday_index: Option<usize>,
+    pub start: Option<String>,
+    pub end: Option<String>,
+    pub name: Option<String>,
+    pub teacher: Option<String>,
+    pub room: Option<String>,
+}
+
+/// Validate using the same clock parser as recording classification, not a separate notion of time.
+pub(crate) fn manual_row(change: &ManualClassChange, slot: String) -> Result<TimeSlotRow, String> {
+    let day = change.weekday_index.filter(|day| *day < 7).ok_or("Choose a weekday")?;
+    let start = change.start.as_deref().unwrap_or("").trim();
+    let end = change.end.as_deref().unwrap_or("").trim();
+    let (start, end) = parse_time_range(&format!("{start}~{end}"))
+        .ok_or("Enter a valid start and end time (end must be later)")?;
+    let text = |value: Option<&String>| -> Result<String, String> {
+        let value = value.map(|s| s.trim()).unwrap_or("");
+        if value.len() > MAX_LABEL_BYTES || value.chars().any(char::is_control) {
+            return Err("Class details are too long or contain invalid characters".into());
+        }
+        Ok(value.into())
+    };
+    let name = text(change.name.as_ref())?;
+    if name.is_empty() {
+        return Err("Enter a course name".into());
+    }
+    let mut days = vec![None; 7];
+    days[day] = Some(CourseSlot {
+        name,
+        teacher: text(change.teacher.as_ref())?,
+        room: text(change.room.as_ref())?,
+        color: "#6750A4".into(),
+    });
+    Ok(TimeSlotRow {
+        slot,
+        time: format!("{}~{}", start.format("%H:%M"), end.format("%H:%M")),
+        days,
+        manual: true,
+    })
+}
+
+pub(crate) fn append_manual_row(slots: &mut Vec<TimeSlotRow>, row: TimeSlotRow) -> Result<(), String> {
+    if slots.len() >= MAX_PERIODS {
+        return Err("The timetable has reached its maximum number of periods".into());
+    }
+    let (start, end) = parse_time_range(&row.time).ok_or("Invalid manual class time")?;
+    for existing in slots.iter() {
+        let Some((a, b)) = parse_time_range(&existing.time) else { continue };
+        if start >= b || a >= end { continue; }
+        for day in 0..7 {
+            let manual = row.days.get(day).and_then(Option::as_ref);
+            let other = existing.days.get(day).and_then(Option::as_ref);
+            if let (Some(m), Some(o)) = (manual, other) {
+                return Err(format!("{} overlaps {} on {} ({}). Choose a different time or remove one of these classes.",
+                    m.name, o.name, ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"][day],
+                    existing.time));
+            }
+        }
+    }
+    slots.push(row);
+    // Stable chronological order; other days can share the same time.
+    slots.sort_by_key(|row| parse_time_range(&row.time).map(|(start, _)| start));
+    Ok(())
 }
 
 fn weekday_to_index(wd: Weekday) -> usize {
@@ -387,7 +452,7 @@ pub fn match_current_class(
     for row in &schedule.slots {
         if let Some(Some(course)) = row.days.get(day_idx) {
             if let Some((start, end)) = parse_time_range(&row.time) {
-                if now_time >= start && now_time <= end {
+                if now_time >= start && now_time < end {
                     return Some(CurrentClassMatch {
                         kind: MatchKind::Active,
                         slot: row.slot.clone(),
@@ -469,10 +534,7 @@ async fn fetch_schedule_inner(
     result
 }
 
-async fn fetch_schedule_at(
-    client: &reqwest::Client,
-    url: &Url,
-) -> Result<UnifiedSchedule, String> {
+async fn fetch_schedule_at(client: &reqwest::Client, url: &Url) -> Result<UnifiedSchedule, String> {
     let is_eportal = url.path() == EPORTAL_SCHEDULE_PATH;
     let mut resp = client
         .get(url.clone())
@@ -687,6 +749,81 @@ mod tests {
         let parsed = parse_schedule_json(raw, "https://eportal.example.com/api/schedule").unwrap();
         assert_eq!(parsed.school_name, "NUTC Eportal");
         assert_eq!(parsed.slots[0].days[0].as_ref().unwrap().name, "Algorithms");
+    }
+
+    #[test]
+    fn rejects_invalid_rows_without_overwriting_a_valid_schedule() {
+        let valid = r#"{"slot":"A","time":"09:00~10:00","days":[{"name":"Design"}]}"#;
+        let bad = [
+            r#"{"slot":"B","time":"25:99~25:99","days":[{}]}"#,
+            r#"{"slot":"B","time":"10:00~09:00","days":[{}]}"#,
+            r#"{"slot":"B","time":"10:00~10:00","days":[{}]}"#,
+            r#"{"slot":"B","time":"09:00~10:00"}"#,
+            r#"{"slot":{},"time":"09:00~10:00","days":[{}]}"#,
+            r#"{"slot":"B","time":"09:00~10:00","days":[{"name":12}]}"#,
+            r#"{"slot":"B","time":"09:00~10:00","days":[{}, {}, {}, {}, {}, {}, {}, {}]}"#,
+        ];
+        let db = crate::storage::Storage::open_in_memory().unwrap();
+        let previous = parse_schedule_json(&format!("[{valid}]"), "").unwrap();
+        db.save_schedule(&previous).unwrap();
+        for row in bad {
+            for body in [
+                format!(r#"{{"slots":[{valid},{row}]}}"#),
+                format!(r#"{{"data":[{valid},{row}]}}"#),
+                format!("[{valid},{row}]"),
+            ] {
+                assert!(
+                    parse_schedule_json(&body, "")
+                        .and_then(|s| db.save_schedule(&s))
+                        .is_err(),
+                    "accepted invalid row: {row}"
+                );
+                assert_eq!(db.load_schedule().unwrap().as_ref(), Some(&previous));
+            }
+        }
+        // Legacy arrays with omitted trailing weekdays still work.
+        assert_eq!(
+            parse_schedule_json(&format!("[{valid}]"), "")
+                .unwrap()
+                .slots[0]
+                .days
+                .len(),
+            7
+        );
+    }
+
+    #[test]
+    fn rejects_unreasonable_label_row_and_document_sizes() {
+        let row =
+            |name: &str| serde_json::json!({"slot":1,"time":"09:00~10:00","days":[{"name":name}]});
+        assert!(
+            parse_schedule_json(&serde_json::json!([row(&"x".repeat(8192))]).to_string(), "")
+                .is_err()
+        );
+        assert!(
+            parse_schedule_json(&serde_json::json!(vec![row("C"); 513]).to_string(), "").is_err()
+        );
+        let raw = format!(
+            "{}{}",
+            " ".repeat(MAX_SCHEDULE_BODY_BYTES),
+            serde_json::json!([row("C")])
+        );
+        assert!(parse_schedule_json(&raw, "").is_err());
+    }
+
+    #[test]
+    fn at_shared_period_boundary_new_course_wins() {
+        let raw = r#"[{"slot":"A","time":"09:00~10:00","days":[{"name":"First"}]},
+            {"slot":"A","time":"10:00~11:00","days":[{"name":"Second"}]}]"#;
+        let schedule = parse_schedule_json(raw, "").unwrap();
+        let at = NaiveDate::from_ymd_opt(2026, 12, 28)
+            .unwrap()
+            .and_hms_opt(10, 0, 0)
+            .unwrap();
+        assert_eq!(
+            match_current_class(&schedule, at, 0).unwrap().course.name,
+            "Second"
+        );
     }
 
     #[test]

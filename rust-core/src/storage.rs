@@ -6,7 +6,7 @@ use chrono::NaiveDateTime;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-use crate::schedule::{CurrentClassMatch, UnifiedSchedule};
+use crate::schedule::{append_manual_row, manual_row, CurrentClassMatch, ManualClassChange, UnifiedSchedule};
 
 const MAX_SEGMENT_BYTES: usize = 120;
 
@@ -115,27 +115,93 @@ impl Storage {
         self.data_version.fetch_add(1, Ordering::Release);
     }
 
-    pub fn save_schedule(&self, schedule: &UnifiedSchedule) -> Result<(), String> {
+    fn read_schedule_locked(conn: &Connection) -> Result<Option<UnifiedSchedule>, String> {
+        let raw: Option<String> = conn.query_row("SELECT json_data FROM schedules WHERE id = 1", [], |row| row.get(0))
+            .optional().map_err(|e| format!("Failed to load schedule: {e}"))?;
+        raw.map(|raw| serde_json::from_str::<UnifiedSchedule>(&raw)
+            .map_err(|e| format!("Failed to parse stored schedule: {e}"))).transpose()
+    }
+
+    fn write_schedule_locked(&self, conn: &Connection, schedule: &UnifiedSchedule) -> Result<(), String> {
         let json_data = serde_json::to_string(schedule)
             .map_err(|e| format!("Failed to serialize schedule: {e}"))?;
-        {
-            let conn = self.conn.lock().map_err(|_| "Storage lock poisoned")?;
-            conn.execute(
-                "INSERT INTO schedules (id, source_url, json_data, synced_at)
-                 VALUES (1, ?1, ?2, ?3)
-                 ON CONFLICT(id) DO UPDATE SET
-                   source_url = excluded.source_url,
-                   json_data = excluded.json_data,
-                   synced_at = excluded.synced_at",
-                params![schedule.source_url, json_data, schedule.synced_at],
-            )
-            .map_err(|e| format!("Failed to save schedule: {e}"))?;
-            if let Ok(mut cache) = self.schedule_cache.lock() {
-                *cache = Some(Some(schedule.clone()));
-            }
+        conn.execute(
+            "INSERT INTO schedules (id, source_url, json_data, synced_at)
+             VALUES (1, ?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET
+               source_url = excluded.source_url,
+               json_data = excluded.json_data,
+               synced_at = excluded.synced_at",
+            params![schedule.source_url, json_data, schedule.synced_at],
+        ).map_err(|e| format!("Failed to save schedule: {e}"))?;
+        if let Ok(mut cache) = self.schedule_cache.lock() {
+            *cache = Some(Some(schedule.clone()));
         }
         self.bump_version();
         Ok(())
+    }
+
+    /// A validated remote/file import replaces the entire timetable atomically.
+    pub fn save_schedule(&self, schedule: &UnifiedSchedule) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "Storage lock poisoned")?;
+        let mut replacement = schedule.clone();
+        replacement.slots.retain(|row| !row.manual);
+        self.write_schedule_locked(&conn, &replacement)
+    }
+
+    /// Clear only the timetable. Recording files and their metadata remain intact.
+    pub fn clear_schedule(&self) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "Storage lock poisoned")?;
+        conn.execute("DELETE FROM schedules WHERE id = 1", [])
+            .map_err(|e| format!("Failed to clear timetable: {e}"))?;
+        if let Ok(mut cache) = self.schedule_cache.lock() {
+            *cache = Some(None);
+        }
+        self.bump_version();
+        Ok(())
+    }
+
+    /// Apply one local edit against the latest persisted schedule under the same DB lock as sync.
+    pub fn change_manual_class(&self, change: &ManualClassChange) -> Result<UnifiedSchedule, String> {
+        let conn = self.conn.lock().map_err(|_| "Storage lock poisoned")?;
+        let mut schedule = Self::read_schedule_locked(&conn)?.unwrap_or_else(|| UnifiedSchedule {
+            school_name: "My timetable".into(), source_url: String::new(), synced_at: 0, slots: vec![],
+        });
+        let slot = if let Some(id) = change.slot.as_deref() {
+            let index = schedule.slots.iter().position(|row| row.manual && row.slot == id)
+                .ok_or("The manual class is no longer available")?;
+            schedule.slots.remove(index);
+            id.to_owned()
+        } else {
+            if change.delete { return Err("Choose a manual class first".into()); }
+            format!("manual-{}", uuid::Uuid::new_v4())
+        };
+        if !change.delete {
+            append_manual_row(&mut schedule.slots, manual_row(change, slot)?)?;
+        }
+        self.write_schedule_locked(&conn, &schedule)?;
+        Ok(schedule)
+    }
+
+    /// Replace the entire timetable with a reviewed screenshot import atomically.
+    /// Validate the full new batch before writing; recordings are never touched.
+    pub fn replace_manual_classes(&self, changes: &[ManualClassChange]) -> Result<UnifiedSchedule, String> {
+        if changes.is_empty() || changes.len() > 128 {
+            return Err("Choose between 1 and 128 reviewed classes".into());
+        }
+        let conn = self.conn.lock().map_err(|_| "Storage lock poisoned")?;
+        let mut schedule = UnifiedSchedule {
+            school_name: "My timetable".into(), source_url: String::new(), synced_at: 0, slots: vec![],
+        };
+        for change in changes {
+            if change.delete || change.slot.is_some() {
+                return Err("A screenshot import can only add new classes".into());
+            }
+            let slot = format!("manual-{}", uuid::Uuid::new_v4());
+            append_manual_row(&mut schedule.slots, manual_row(change, slot)?)?;
+        }
+        self.write_schedule_locked(&conn, &schedule)?;
+        Ok(schedule)
     }
 
     pub fn load_schedule(&self) -> Result<Option<UnifiedSchedule>, String> {
@@ -145,29 +211,37 @@ impl Storage {
             }
         }
         let conn = self.conn.lock().map_err(|_| "Storage lock poisoned")?;
-        let raw: Option<String> = conn
-            .query_row("SELECT json_data FROM schedules WHERE id = 1", [], |row| {
-                row.get(0)
-            })
-            .optional()
-            .map_err(|e| format!("Failed to load schedule: {e}"))?;
-        let parsed = match raw {
-            Some(s) => Some(
-                serde_json::from_str::<UnifiedSchedule>(&s)
-                    .map_err(|e| format!("Failed to parse stored schedule: {e}"))?,
-            ),
-            None => None,
-        };
+        let parsed = Self::read_schedule_locked(&conn)?;
         if let Ok(mut cache) = self.schedule_cache.lock() {
             *cache = Some(parsed.clone());
         }
         Ok(parsed)
     }
 
-    pub fn insert_recording(&self, rec: &RecordingRecord) -> Result<(), String> {
+    pub fn insert_recording(&self, rec: &RecordingRecord) -> Result<RecordingRecord, String> {
+        let mut rec = rec.clone();
         let tags_json = serde_json::to_string(&rec.tags).unwrap_or_else(|_| "[]".to_string());
         {
             let conn = self.conn.lock().map_err(|_| "Storage lock poisoned")?;
+            // Recording and Combine can prepare on different threads before either
+            // writer creates its file. Reserve a name under the same DB lock as insertion.
+            let requested = PathBuf::from(&rec.file_path);
+            let mut candidate = requested.clone();
+            let mut suffix = 1_u64;
+            loop {
+                let key = candidate.to_string_lossy();
+                let used: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM recordings WHERE file_path = ?1)",
+                    [key.as_ref()], |r| r.get(0),
+                ).map_err(|e| format!("Failed to reserve recording path: {e}"))?;
+                if !used && !candidate.exists() {
+                    rec.file_path = key.into_owned();
+                    break;
+                }
+                suffix += 1;
+                let stem = requested.file_stem().unwrap_or_default().to_string_lossy();
+                candidate = requested.with_file_name(format!("{stem}-{suffix}.m4a"));
+            }
             conn.execute(
                 "INSERT INTO recordings (id, file_path, course_name, teacher, room, slot, started_at, duration_ms, status, notes, tags)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
@@ -186,6 +260,30 @@ impl Storage {
                 ],
             )
             .map_err(|e| format!("Failed to insert recording: {e}"))?;
+        }
+        self.bump_version();
+        Ok(rec)
+    }
+
+    /// The course selector changes the grouping of the current take, never its open file.
+    /// Conditional update also rejects commands arriving after completion or discard.
+    pub fn assign_active_recording_course(
+        &self,
+        id: &str,
+        course: Option<(&str, &str, &str, &str)>,
+    ) -> Result<(), String> {
+        let (name, teacher, room, slot) = course.unwrap_or(("Uncategorized", "", "", ""));
+        if name.trim().is_empty() {
+            return Err("Choose a named class or No class".into());
+        }
+        let conn = self.conn.lock().map_err(|_| "Storage lock poisoned")?;
+        let count = conn.execute(
+            "UPDATE recordings SET course_name = ?1, teacher = ?2, room = ?3, slot = ?4
+             WHERE id = ?5 AND status = 'recording'",
+            params![name, teacher, room, slot, id],
+        ).map_err(|e| format!("Cannot assign recording class: {e}"))?;
+        if count != 1 {
+            return Err("This recording is no longer active".into());
         }
         self.bump_version();
         Ok(())
@@ -282,6 +380,57 @@ impl Storage {
         };
         self.bump_version();
         Ok(updated)
+    }
+
+    /// Marks are ordinary timestamped note lines. Serialize their edits with all other
+    /// database writes and change only notes, never tags or recording status.
+    pub fn capture_mark(&self, id: &str, stamp: &str, caption: &str) -> Result<(), String> {
+        if !stamp.starts_with('[') || !stamp.ends_with(']') || stamp.contains(['\r', '\n']) {
+            return Err("Invalid mark timestamp".into());
+        }
+        let caption = caption.trim();
+        if caption.contains(['\r', '\n']) {
+            return Err("Mark caption must fit on one line".into());
+        }
+        {
+            let conn = self.conn.lock().map_err(|_| "Storage lock poisoned")?;
+            let mut notes: String = conn
+                .query_row(
+                    "SELECT notes FROM recordings WHERE id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| format!("Failed to read marks: {e}"))?
+                .ok_or_else(|| format!("Recording not found: {id}"))?;
+            // Locate a whole, uncaptioned marker. Preserve arbitrary neighboring text,
+            // including a concurrently added note, Unicode and CRLF line endings.
+            let mut start = 0usize;
+            let blank = notes.split_inclusive('\n').find_map(|line| {
+                let stripped = line.trim_end_matches(['\n', '\r']);
+                let found = (stripped == stamp).then_some(start + stripped.len());
+                start += line.len();
+                found
+            });
+            match (caption.is_empty(), blank) {
+                (true, Some(_)) => return Ok(()), // same moment twice while paused
+                (true, None) => {
+                    if !notes.is_empty() && !notes.ends_with('\n') {
+                        notes.push('\n');
+                    }
+                    notes.push_str(stamp);
+                }
+                (false, Some(end)) => notes.insert_str(end, &format!(" {caption}")),
+                (false, None) => return Err("Mark changed; edit it in lecture notes.".into()),
+            }
+            conn.execute(
+                "UPDATE recordings SET notes = ?1 WHERE id = ?2",
+                params![notes, id],
+            )
+            .map_err(|e| format!("Failed to save mark: {e}"))?;
+        }
+        self.bump_version();
+        Ok(())
     }
 
     pub fn delete_recording(&self, id: &str) -> Result<(), String> {
@@ -388,33 +537,44 @@ fn row_to_recording(row: &rusqlite::Row<'_>) -> rusqlite::Result<RecordingRecord
 
 /// Replaces filesystem-unsafe characters so course/room names cannot break paths or traverse dirs.
 pub fn sanitize_segment(s: &str) -> String {
-    let cleaned: String = s
-        .trim()
-        .chars()
-        .map(|c| match c {
-            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0' => '_',
-            _ if c.is_control() => '_',
-            _ => c,
-        })
-        .collect();
-    let trimmed = cleaned.trim_matches(|c: char| c == '.' || c.is_whitespace());
-    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
-        return "Uncategorized".to_string();
-    }
-    let truncated = if trimmed.len() > MAX_SEGMENT_BYTES {
-        let mut end = MAX_SEGMENT_BYTES;
-        while end > 0 && !trimmed.is_char_boundary(end) {
-            end -= 1;
+    safe_segments(std::iter::once(s.trim()))
+}
+
+// Sanitize and bound the result while streaming variable values, before allocating the stem.
+fn safe_segments<'a>(pieces: impl IntoIterator<Item = &'a str>) -> String {
+    let mut out = String::with_capacity(MAX_SEGMENT_BYTES);
+    'parts: for piece in pieces {
+        for ch in piece.chars() {
+            let ch = match ch {
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+                _ if ch.is_control() => '_',
+                _ => ch,
+            };
+            if out.is_empty() && (ch == '.' || ch.is_whitespace()) { continue; }
+            if out.len() + ch.len_utf8() > MAX_SEGMENT_BYTES { break 'parts; }
+            out.push(ch);
         }
-        trimmed[..end].trim_matches(|c: char| c == '.' || c.is_whitespace())
-    } else {
-        trimmed
-    };
-    if truncated.is_empty() || truncated == "." || truncated == ".." {
-        "Uncategorized".to_string()
-    } else {
-        truncated.to_string()
     }
+    let name = out.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+    if name.is_empty() { "Uncategorized".into() } else { name.into() }
+}
+
+// Only expand tokens in the pattern, never brace-like text from the timetable itself.
+fn render_stem<'a>(mut pattern: &'a str, fields: &'a [(&str, &'a str)]) -> String {
+    safe_segments(std::iter::from_fn(move || {
+        if pattern.is_empty() { return None; }
+        if pattern.starts_with('{') {
+            if let Some((key, value)) = fields.iter().find(|(key, _)| pattern.starts_with(*key)) {
+                pattern = &pattern[key.len()..];
+                return Some(*value);
+            }
+        }
+        let first = pattern.chars().next().unwrap().len_utf8();
+        let split = pattern[first..].find('{').map(|n| n + first).unwrap_or(pattern.len());
+        let (literal, rest) = pattern.split_at(split);
+        pattern = rest;
+        Some(literal)
+    }))
 }
 
 #[cfg(test)]
@@ -485,31 +645,15 @@ pub fn build_recording_path_with_options(
 
     let custom = template.map(str::trim).filter(|s| !s.is_empty());
     let stem = if let Some(tmpl) = custom {
-        let mut out = tmpl.to_string();
-        for key in ["{class}", "{course}"] {
-            out = out.replace(key, &class_name);
-        }
-        out = out.replace("{date}", &date_str);
-        out = out.replace("{year}", &year_str);
-        out = out.replace("{month}", &month_str);
-        out = out.replace("{day}", &day_str);
-        out = out.replace("{weekday}", &weekday_str);
-        out = out.replace("{time}", &time_str);
-        out = out.replace("{room}", &room);
-        out = out.replace("{teacher}", &teacher);
-        out = out.replace("{slot}", &slot);
         let lesson_str = lesson_number.max(1).to_string();
-        for key in [
-            "{lesson number}",
-            "{lesson_number}",
-            "{lesson}",
-            "{lession number}",
-            "{lession_number}",
-            "{lession}",
-        ] {
-            out = out.replace(key, &lesson_str);
-        }
-        let cleaned = sanitize_segment(&out);
+        let cleaned = render_stem(tmpl, &[
+            ("{class}", &class_name), ("{course}", &class_name), ("{date}", &date_str),
+            ("{year}", &year_str), ("{month}", &month_str), ("{day}", &day_str),
+            ("{weekday}", &weekday_str), ("{time}", &time_str), ("{room}", &room),
+            ("{teacher}", &teacher), ("{slot}", &slot), ("{lesson number}", &lesson_str),
+            ("{lesson_number}", &lesson_str), ("{lesson}", &lesson_str),
+            ("{lession number}", &lesson_str), ("{lession_number}", &lesson_str), ("{lession}", &lesson_str),
+        ]);
         if cleaned.is_empty() || (cleaned == "Uncategorized" && class_name != "Uncategorized") {
             format!("{date_str}_{time_str}_{folder}")
         } else {
@@ -527,6 +671,9 @@ pub fn build_recording_path_with_options(
     };
 
     let dir = base_dir.join(folder);
+    // Users can type the extension in a custom pattern; append it exactly once.
+    let stem = stem.get(stem.len().saturating_sub(4)..).filter(|end| end.eq_ignore_ascii_case(".m4a"))
+        .map(|_| &stem[..stem.len() - 4]).unwrap_or(&stem);
     let candidate = dir.join(format!("{stem}.m4a"));
     if !candidate.exists() {
         return candidate;
@@ -633,6 +780,50 @@ mod tests {
     }
 
     #[test]
+    fn test_simultaneous_capture_and_combine_reserve_distinct_output_paths() {
+        // Both callers can prepare before MediaRecorder/MediaMuxer creates either file.
+        let folder = std::env::temp_dir().join(format!("recording-reserve-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let storage = std::sync::Arc::new(Storage::open_in_memory_with_dir(folder.clone()).unwrap());
+        let gate = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let workers: Vec<_> = (0..2).map(|i| {
+            let (storage, gate, path) = (storage.clone(), gate.clone(), folder.join("lecture.m4a"));
+            std::thread::spawn(move || {
+                let rec = RecordingRecord { id: format!("rec-{i}"), file_path: path.to_string_lossy().into_owned(),
+                    course_name: "Synthetic".into(), teacher: String::new(), room: String::new(),
+                    slot: String::new(), started_at: 0, duration_ms: 0, status: "recording".into(),
+                    notes: String::new(), tags: vec![] };
+                gate.wait();
+                storage.insert_recording(&rec).unwrap();
+                storage.get_recording(&rec.id).unwrap().unwrap()
+            })
+        }).collect();
+        let rows: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+        assert_ne!(rows[0].file_path, rows[1].file_path);
+        std::fs::write(&rows[0].file_path, b"first").unwrap();
+        std::fs::write(&rows[1].file_path, b"second").unwrap();
+        storage.delete_recording(&rows[0].id).unwrap();
+        assert_eq!(std::fs::read(&rows[1].file_path).unwrap(), b"second");
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn filename_preserves_literal_course_tokens_and_adds_one_extension() {
+        let dt = NaiveDate::from_ymd_opt(2026, 11, 18).unwrap().and_hms_opt(10, 15, 0).unwrap();
+        let course = CurrentClassMatch { kind: MatchKind::Active, slot: "3".into(), time: "10:00~11:00".into(),
+            weekday_index: 2, course: CourseSlot { name: "Media {room}".into(), teacher: "Tutor".into(), room: "Studio".into(), color: "".into() } };
+        let p = build_recording_path_with_options(Path::new("/recordings"), Some(&course), dt,
+            Some("{year}-{month}-{day}-{weekday}_{class}_{room}.M4A"), None, 1);
+        assert_eq!(p.file_name().unwrap().to_str().unwrap(), "2026-11-18-Wed_Media {room}_Studio.m4a");
+    }
+
+    #[test]
+    fn filename_bounds_unicode_and_preserves_unknown_tokens() {
+        assert_eq!(render_stem("文{class}/{unknown}", &[("{class}", "門")]), "文門_{unknown}");
+        assert_eq!(render_stem("{class}XX", &[("{class}", &"課".repeat(100))]), "課".repeat(40));
+    }
+
+    #[test]
     fn test_sqlite_recording_lifecycle_and_notes() {
         let storage = Storage::open_in_memory().unwrap();
         let v0 = storage.data_version();
@@ -665,9 +856,67 @@ mod tests {
         assert_eq!(updated.notes, "Discussed midterm project");
         assert_eq!(updated.tags, vec!["midterm", "summary"]);
 
+        storage.capture_mark("rec-1", "[00:02]", "").unwrap();
+        storage.capture_mark("rec-1", "[00:02]", "").unwrap();
+        storage.capture_mark("rec-1", "[00:05]", "").unwrap();
+        storage.capture_mark("rec-1", "[00:02]", "例題").unwrap();
+        assert!(storage
+            .capture_mark("rec-1", "[00:02]", "stale edit")
+            .is_err());
+        assert!(storage.capture_mark("unknown", "[00:01]", "").is_err());
+        let marked = storage.get_recording("rec-1").unwrap().unwrap();
+        assert_eq!(
+            marked.notes,
+            "Discussed midterm project\n[00:02] 例題\n[00:05]"
+        );
+        assert_eq!(marked.tags, vec!["midterm", "summary"]);
+        assert_eq!(marked.duration_ms, 12000);
         let list = storage.list_recordings(Some("Demo Course"), 10).unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].id, "rec-1");
+    }
+
+    #[test]
+    fn live_class_assignment_changes_only_course_metadata_and_can_be_cleared() {
+        let db = Storage::open_in_memory().unwrap();
+        let rec = db.insert_recording(&RecordingRecord {
+            id: "active".into(), file_path: "/synthetic/original.m4a".into(),
+            course_name: "Uncategorized".into(), teacher: "".into(), room: "".into(), slot: "".into(),
+            started_at: 42, duration_ms: 123, status: "recording".into(),
+            notes: "[00:02] 例題".into(), tags: vec!["review".into()],
+        }).unwrap();
+        let before = db.data_version();
+        db.assign_active_recording_course(&rec.id, Some(("會計學", "王老師", "205", "3"))).unwrap();
+        let assigned = RecordingRecord {
+            course_name: "會計學".into(), teacher: "王老師".into(), room: "205".into(), slot: "3".into(),
+            ..rec.clone()
+        };
+        assert_eq!(db.list_recordings(Some("會計學"), 10).unwrap(), vec![assigned]);
+        assert!(db.list_recordings(Some("Uncategorized"), 10).unwrap().is_empty());
+        assert!(db.data_version() > before);
+        db.assign_active_recording_course(&rec.id, None).unwrap();
+        assert_eq!(db.get_recording(&rec.id).unwrap(), Some(rec));
+    }
+
+    #[test]
+    fn stale_or_invalid_class_assignment_cannot_modify_either_take() {
+        let db = Storage::open_in_memory().unwrap();
+        let a = db.insert_recording(&RecordingRecord {
+            id: "A".into(), file_path: "/synthetic/a.m4a".into(), course_name: "A class".into(),
+            teacher: "".into(), room: "".into(), slot: "".into(), started_at: 1, duration_ms: 0,
+            status: "recording".into(), notes: "note A".into(), tags: vec![],
+        }).unwrap();
+        let finished_a = db.complete_recording(&a.id, 5000).unwrap();
+        let b = db.insert_recording(&RecordingRecord {
+            id: "B".into(), file_path: "/synthetic/b.m4a".into(), ..a
+        }).unwrap();
+        let version = db.data_version();
+        assert!(db.assign_active_recording_course("A", Some(("Wrong", "", "", ""))).is_err());
+        assert!(db.assign_active_recording_course("removed", None).is_err());
+        assert!(db.assign_active_recording_course("B", Some(("  ", "", "", ""))).is_err());
+        assert_eq!(db.data_version(), version);
+        assert_eq!(db.get_recording("A").unwrap(), Some(finished_a));
+        assert_eq!(db.get_recording("B").unwrap(), Some(b));
     }
 
     #[test]
@@ -681,10 +930,157 @@ mod tests {
                 slot: "1".to_string(),
                 time: "08:10~09:00".to_string(),
                 days: vec![None, None, None, None, None, None, None],
+                manual: false,
             }],
         };
         storage.save_schedule(&sched).unwrap();
         let loaded = storage.load_schedule().unwrap().unwrap();
         assert_eq!(loaded, sched);
     }
+
+    fn manual_change(name: &str, day: usize, start: &str, end: &str) -> ManualClassChange {
+        ManualClassChange {
+            slot: None, delete: false, weekday_index: Some(day),
+            start: Some(start.into()), end: Some(end.into()), name: Some(name.into()),
+            teacher: Some("Tutor".into()), room: Some("Room 42".into()),
+        }
+    }
+
+    #[test]
+    fn manual_create_edit_and_remove_updates_current_class_without_relabelling_recordings() {
+        let db = Storage::open_in_memory().unwrap();
+        let change = manual_change("Design", 0, "09:00", "10:00");
+        let saved = db.change_manual_class(&change).unwrap();
+        assert_eq!(saved.school_name, "My timetable");
+        assert_eq!(saved.source_url, "");
+        assert_eq!(saved.slots.len(), 1);
+        let slot = saved.slots[0].slot.clone();
+        let now = chrono::NaiveDate::from_ymd_opt(2026, 12, 28).unwrap().and_hms_opt(9, 30, 0).unwrap();
+        let matched = crate::schedule::match_current_class(&saved, now, 15).unwrap();
+        assert_eq!(matched.course.name, "Design");
+        assert_eq!(matched.course.room, "Room 42");
+        assert_eq!(matched.slot, slot);
+
+        // The same stable identity follows the class even when its time/day changes.
+        let mut moved = manual_change("Design", 1, "09:30", "10:30");
+        moved.slot = Some(slot.clone());
+        let saved = db.change_manual_class(&moved).unwrap();
+        assert_eq!(saved.slots.len(), 1);
+        assert_eq!(saved.slots[0].slot, slot);
+        assert!(crate::schedule::match_current_class(&saved, now, 15).is_none());
+        assert_eq!(crate::schedule::match_current_class(&saved, now + chrono::Duration::days(1), 15).unwrap().slot, slot);
+        moved.delete = true;
+        assert!(db.change_manual_class(&moved).unwrap().slots.is_empty());
+        assert!(db.change_manual_class(&moved).is_err());
+        // Removing the last local course remains a valid, reloadable empty timetable.
+        assert!(db.load_schedule().unwrap().unwrap().slots.is_empty());
+    }
+
+    #[test]
+    fn manual_overlap_validation_and_import_replacement_are_atomic() {
+        let db = Storage::open_in_memory().unwrap();
+        let imported = crate::schedule::parse_schedule_json(
+            r#"{"schoolName":"School","slots":[{"slot":"1","time":"08:00~09:00","days":[{"name":"Imported","room":"Lab"}],"manual":true}]}"#,
+            "https://school.example/schedule"
+        ).unwrap();
+        assert!(!imported.slots[0].manual);
+        db.save_schedule(&imported).unwrap();
+        assert!(db.change_manual_class(&manual_change("Overlap", 0, "08:45", "09:30")).is_err());
+        assert_eq!(db.load_schedule().unwrap().unwrap(), imported);
+        assert!(db.change_manual_class(&manual_change("Invalid", 8, "09:00", "10:00")).is_err());
+        assert!(db.change_manual_class(&manual_change("Invalid", 0, "10:00", "09:00")).is_err());
+        assert!(db.change_manual_class(&manual_change("Invalid", 0, "24:00", "25:00")).is_err());
+        assert!(db.change_manual_class(&manual_change(" ", 0, "09:00", "10:00")).is_err());
+
+        let saved = db.change_manual_class(&manual_change("Adjacent", 0, "09:00", "10:00")).unwrap();
+        assert_eq!(saved.slots.len(), 2);
+        assert_eq!(saved.source_url, imported.source_url);
+        let saved = db.change_manual_class(&manual_change("Different weekday", 1, "08:30", "09:30")).unwrap();
+        assert_eq!(saved.slots.len(), 3);
+        // A local request cannot edit a provider-owned class.
+        let mut remove = manual_change("Ignored", 0, "08:00", "09:00");
+        remove.slot = Some("1".into()); remove.delete = true;
+        assert!(db.change_manual_class(&remove).is_err());
+        assert_eq!(db.load_schedule().unwrap().unwrap(), saved);
+        // Import replaces every earlier class, including conflicting manual entries.
+        let conflicting = crate::schedule::parse_schedule_json(
+            r#"{"slots":[{"slot":"replacement","time":"09:15~10:15","days":[{"name":"New provider course"}]}]}"#,
+            "https://school.example/replaced"
+        ).unwrap();
+        db.save_schedule(&conflicting).unwrap();
+        assert_eq!(db.load_schedule().unwrap().unwrap(), conflicting);
+    }
+
+    #[test]
+    fn clearing_schedule_preserves_recordings_and_allows_fresh_import() {
+        let db = Storage::open_in_memory().unwrap();
+        let previous = crate::schedule::parse_schedule_json(
+            r#"{"slots":[{"slot":"1","time":"08:10～09:00","days":[null,{"name":"PE"}]}]}"#,
+            "https://school.example/old").unwrap();
+        db.save_schedule(&previous).unwrap();
+        db.change_manual_class(&manual_change("Manual", 1, "09:00", "10:00")).unwrap();
+        assert_eq!(db.load_schedule().unwrap().unwrap().slots.len(), 2);
+        let recording = RecordingRecord {
+            id: "keep".into(), file_path: "/tmp/keep.m4a".into(), course_name: "PE".into(),
+            teacher: "Teacher".into(), room: "Gym".into(), slot: "1".into(), started_at: 1700000000,
+            duration_ms: 12000, status: "completed".into(), notes: "Keep my notes".into(), tags: vec!["tag".into()],
+        };
+        db.insert_recording(&recording).unwrap();
+        let version = db.data_version();
+        db.clear_schedule().unwrap();
+        assert!(db.load_schedule().unwrap().is_none());
+        assert!(db.data_version() > version);
+        db.clear_schedule().unwrap();
+        let replacement = crate::schedule::parse_schedule_json(
+            r#"{"slots":[{"slot":"2","time":"09:00~10:00","days":[null,{"name":"Programming"}]}]}"#,
+            "https://school.example/new").unwrap();
+        db.save_schedule(&replacement).unwrap();
+        assert_eq!(db.load_schedule().unwrap().unwrap(), replacement);
+        assert_eq!(db.get_recording("keep").unwrap(), Some(recording));
+    }
+
+    #[test]
+    fn screenshot_batch_replaces_old_classes_only_after_validation() {
+        let db = Storage::open_in_memory().unwrap();
+        let imported = crate::schedule::parse_schedule_json(
+            r#"{"schoolName":"School","slots":[{"slot":"1","time":"08:00~09:00","days":[{"name":"Provider"}]}]}"#,
+            "https://school.example/schedule"
+        ).unwrap();
+        db.save_schedule(&imported).unwrap();
+        let initial = db.change_manual_class(&manual_change("Existing manual", 1, "09:00", "10:00")).unwrap();
+        let good = manual_change("Reviewed Chinese 課程", 0, "10:00", "11:00");
+        // The first valid candidate must not be saved when a later row overlaps.
+        let collision = manual_change("Conflict", 0, "10:30", "11:30");
+        assert!(db.replace_manual_classes(&[good, collision]).is_err());
+        assert_eq!(db.load_schedule().unwrap().unwrap(), initial);
+        let good = manual_change("Reviewed Chinese 課程", 0, "10:00", "11:00");
+        let next = manual_change("English", 2, "08:00", "09:00");
+        let saved = db.replace_manual_classes(&[good, next]).unwrap();
+        assert!(saved.source_url.is_empty());
+        assert_eq!(saved.slots.len(), 2);
+        assert!(saved.slots.iter().all(|row| row.manual));
+        for initial_row in &initial.slots { assert!(!saved.slots.contains(initial_row)); }
+        let mut illegal = manual_change("Attempted edit", 1, "10:00", "11:00");
+        illegal.slot = Some("1".into());
+        assert!(db.replace_manual_classes(&[illegal]).is_err());
+        assert!(db.replace_manual_classes(&[]).is_err());
+        assert_eq!(db.load_schedule().unwrap().unwrap(), saved);
+    }
+
+    #[test]
+    fn manual_classes_survive_reopening_the_database() {
+        let dir = std::env::temp_dir().join(format!("lectureshelf-manual-test-{}", uuid::Uuid::new_v4()));
+        let db_path = dir.join("test.sqlite");
+        let saved = {
+            let db = Storage::open(&db_path, dir.join("recordings")).unwrap();
+            db.change_manual_class(&manual_change("Persistent", 5, "07:00", "08:00")).unwrap()
+        };
+        {
+            let db = Storage::open(&db_path, dir.join("recordings")).unwrap();
+            assert_eq!(db.load_schedule().unwrap(), Some(saved));
+        }
+        // This uniquely created test directory contains no user's schedule or recordings.
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
 }

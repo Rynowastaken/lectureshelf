@@ -20,6 +20,7 @@ import com.ryno.classrecorder.core.JsonModels
 import com.ryno.classrecorder.core.McpStatus
 import com.ryno.classrecorder.core.MicrophonePreferences
 import com.ryno.classrecorder.core.PromotionGrant
+import com.ryno.classrecorder.core.RecordingLiveUpdatePolicy
 import com.ryno.classrecorder.core.RecordingExporter
 import com.ryno.classrecorder.core.RecordingFailsafe
 import com.ryno.classrecorder.core.RecordingMerger
@@ -40,6 +41,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import com.ryno.classrecorder.ui.screens.CaptureMarks
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -115,7 +118,7 @@ class MainViewModel(
 
     val selectedTab: StateFlow<Int> = savedStateHandle.getStateFlow(
         KEY_SELECTED_TAB,
-        DEFAULT_TAB_INDEX
+        migrateLegacyTab(savedStateHandle.get<Int>("selected_tab"))
     )
 
     fun selectTab(index: Int) {
@@ -127,16 +130,16 @@ class MainViewModel(
 
     val recorderState = RecordingService.state
 
+    private val recordingDataGate = RecordingDataGate()
     private val lastSeenDataVersion = AtomicLong(-1L)
     private val exportBusy = AtomicBoolean(false)
     private val updateCheckBusy = AtomicBoolean(false)
     private val updateDownloadBusy = AtomicBoolean(false)
     private val mcpToggleBusy = AtomicBoolean(false)
 
-    @Volatile
-    private var pendingExportTarget: ExportTarget = ExportTarget.All
-    @Volatile
-    private var pendingExportFormat: ExportFormat = ExportFormat.ZIP
+    private val assistantPreferences by lazy {
+        getApplication<Application>().getSharedPreferences("assistant_access", Context.MODE_PRIVATE)
+    }
 
     private val schedulePreferences by lazy {
         getApplication<Application>().getSharedPreferences("schedule_preferences", Context.MODE_PRIVATE)
@@ -146,7 +149,8 @@ class MainViewModel(
         val ctx = getApplication<Application>()
         AppRecordingBridge.ensureCoreInitialized(ctx)
 
-        if (PromotionGrant.isShizukuReady() && PromotionGrant.hasPermission(ctx)) {
+        if (RecordingLiveUpdatePolicy.isXiaomiFamily(android.os.Build.MANUFACTURER, android.os.Build.BRAND) &&
+            PromotionGrant.isShizukuReady() && PromotionGrant.hasPermission(ctx)) {
             viewModelScope.launch(Dispatchers.IO) {
                 val ok = PromotionGrant.request(ctx, enable = true)
                 android.util.Log.i("ClassRecorderPromo", "promotion granted=$ok")
@@ -174,14 +178,27 @@ class MainViewModel(
                     legacyPrefs.edit().clear().apply()
                 }
             }
-            // Restore original pre-audit behavior: auto-start MCP server on 0.0.0.0:8765
-            runCatching { RustCore.startMcpServer(AppDefaults.MCP_PORT) }
+            // Keep the established first-run default, but never override an explicit Off.
+            runCatching {
+                AssistantAccessGate.restore(
+                    readChoice = { assistantPreferences.getBoolean("allowed", true) },
+                    apply = { applyAssistantAccess(it, AppDefaults.MCP_PORT) }
+                )
+            }.onFailure { android.util.Log.w("LectureShelf", "Assistant access restore failed", it) }
 
-            val activeId = RecordingService.state.value.activeRecording?.id
-            val recovered = RecordingFailsafe.recoverOrphanedRecordings(ctx, activeId)
-            if (recovered > 0) {
-                val suffix = if (recovered == 1) "recording" else "recordings"
-                _ui.update { it.copy(statusMessage = "Recovered $recovered interrupted $suffix") }
+            try {
+                val recovered = recordingDataGate.finishStartupRecovery {
+                    val activeId = RecordingService.state.value.activeRecording?.id
+                    RecordingFailsafe.recoverOrphanedRecordings(ctx, activeId)
+                }
+                if (recovered > 0) {
+                    val suffix = if (recovered == 1) "recording" else "recordings"
+                    _ui.update { it.copy(statusMessage = "Recovered $recovered interrupted $suffix") }
+                }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                android.util.Log.w("LectureShelf", "Startup recording recovery failed", e)
+                showMessage("Couldn't check interrupted recordings. Your saved library is still available.")
             }
             refreshAll()
         }
@@ -224,58 +241,62 @@ class MainViewModel(
 
     fun refreshAll() {
         viewModelScope.launch(Dispatchers.IO) {
-            val version = RustCore.getDataVersion()
+            recordingDataGate.publishSnapshot { refreshAllLocked() }
+        }
+    }
 
-            val schedObj = parseCoreJson(RustCore.getScheduleJson())
-            val schedOk = schedObj?.optBoolean("ok") == true
-            val sched = if (schedOk) {
-                JsonModels.parseSchedule(schedObj.optJSONObject("data"))
-            } else _ui.value.schedule
+    private fun refreshAllLocked() {
+        val version = RustCore.getDataVersion()
 
-            val curObj = parseCoreJson(RustCore.getCurrentClassJson())
-            val cur = if (curObj?.optBoolean("ok") == true) {
-                JsonModels.parseCurrentClass(curObj.optJSONObject("data"))
-            } else _ui.value.currentClass
+        val schedObj = parseCoreJson(RustCore.getScheduleJson())
+        val schedOk = schedObj?.optBoolean("ok") == true
+        val sched = if (schedOk) {
+            JsonModels.parseSchedule(schedObj.optJSONObject("data"))
+        } else _ui.value.schedule
 
-            val recObj = parseCoreJson(RustCore.listRecordings(""))
-            val recOk = recObj?.optBoolean("ok") == true
-            val recs = if (recOk) {
-                JsonModels.parseRecordings(recObj.optJSONArray("data"))
-            } else _ui.value.recordings
+        val curObj = parseCoreJson(RustCore.getCurrentClassJson())
+        val cur = if (curObj?.optBoolean("ok") == true) {
+            JsonModels.parseCurrentClass(curObj.optJSONObject("data"))
+        } else _ui.value.currentClass
 
-            val mcpObj = parseCoreJson(RustCore.getMcpStatus())
-            val mcp = if (mcpObj?.optBoolean("ok") == true) {
-                JsonModels.parseMcpStatus(mcpObj.optJSONObject("data"))
-            } else _ui.value.mcpStatus
+        val recObj = parseCoreJson(RustCore.listRecordings(""))
+        val recOk = recObj?.optBoolean("ok") == true
+        val recs = if (recOk) {
+            JsonModels.parseRecordings(recObj.optJSONArray("data"))
+        } else _ui.value.recordings
 
-            val tmplObj = parseCoreJson(RustCore.getFilenameTemplate())
-            val savedTmpl = if (tmplObj?.optBoolean("ok") == true) {
-                tmplObj.optJSONObject("data")?.optString("template", "").orEmpty()
-            } else ""
+        val mcpObj = parseCoreJson(RustCore.getMcpStatus())
+        val mcp = if (mcpObj?.optBoolean("ok") == true) {
+            JsonModels.parseMcpStatus(mcpObj.optJSONObject("data"))
+        } else _ui.value.mcpStatus
 
-            val fmtObj = parseCoreJson(RustCore.getDateFormat())
-            val savedFmt = if (fmtObj?.optBoolean("ok") == true) {
-                fmtObj.optJSONObject("data")?.optString("dateFormat", "").orEmpty()
-            } else ""
+        val tmplObj = parseCoreJson(RustCore.getFilenameTemplate())
+        val savedTmpl = if (tmplObj?.optBoolean("ok") == true) {
+            tmplObj.optJSONObject("data")?.optString("template", "").orEmpty()
+        } else ""
 
-            val ip = detectLanIp()
-            if (schedOk && recOk) {
-                lastSeenDataVersion.updateAndGet { maxOf(it, version) }
-            }
+        val fmtObj = parseCoreJson(RustCore.getDateFormat())
+        val savedFmt = if (fmtObj?.optBoolean("ok") == true) {
+            fmtObj.optJSONObject("data")?.optString("dateFormat", "").orEmpty()
+        } else ""
 
-            _ui.update { prev ->
-                prev.copy(
-                    schedule = sched,
-                    currentClass = cur,
-                    recordings = recs,
-                    recordingsLoaded = prev.recordingsLoaded || recOk,
-                    mcpStatus = mcp,
-                    lanIp = ip,
-                    filenameTemplate = savedTmpl.ifBlank { prev.filenameTemplate.ifBlank { AppDefaults.FILENAME_TEMPLATE } },
-                    dateFormat = savedFmt.ifBlank { prev.dateFormat.ifBlank { AppDefaults.DATE_FORMAT } },
-                    scheduleSourceInput = sched?.sourceUrl ?: prev.scheduleSourceInput
-                )
-            }
+        val ip = detectLanIp()
+        if (schedOk && recOk) {
+            lastSeenDataVersion.updateAndGet { maxOf(it, version) }
+        }
+
+        _ui.update { prev ->
+            prev.copy(
+                schedule = sched,
+                currentClass = cur,
+                recordings = recs,
+                recordingsLoaded = prev.recordingsLoaded || recOk,
+                mcpStatus = mcp,
+                lanIp = ip,
+                filenameTemplate = savedTmpl.ifBlank { prev.filenameTemplate.ifBlank { AppDefaults.FILENAME_TEMPLATE } },
+                dateFormat = savedFmt.ifBlank { prev.dateFormat.ifBlank { AppDefaults.DATE_FORMAT } },
+                scheduleSourceInput = sched?.sourceUrl ?: prev.scheduleSourceInput
+            )
         }
     }
 
@@ -285,6 +306,10 @@ class MainViewModel(
      * and avoids emitting duplicate states when nothing changed.
      */
     suspend fun refreshForegroundTick() = withContext(Dispatchers.IO) {
+        recordingDataGate.publishSnapshot { refreshForegroundLocked() }
+    }
+
+    private fun refreshForegroundLocked() {
         val currentVersion = RustCore.getDataVersion()
         val versionChanged = currentVersion != lastSeenDataVersion.get()
 
@@ -352,7 +377,7 @@ class MainViewModel(
             showMessage("Enter a valid public https:// schedule URL or 4–32 character share code")
             return
         }
-        updateSchedule("Schedule synced", trimmed) { RustCore.syncSchedule(trimmed) }
+        updateSchedule("Timetable synced", trimmed) { RustCore.syncSchedule(trimmed) }
     }
 
     private fun isValidScheduleSource(input: String): Boolean {
@@ -397,13 +422,13 @@ class MainViewModel(
         schedulePreferences.getString("signed_in_source", null) == sourceUrl
 
     fun syncSignedInPortal(sourceUrl: String, json: String) {
-        updateSchedule("Schedule synced", sourceUrl, signedIn = true) {
+        updateSchedule("Timetable synced", sourceUrl, signedIn = true) {
             RustCore.importScheduleJson(json, sourceUrl)
         }
     }
 
     fun importSchedule(uri: Uri) {
-        updateSchedule("Schedule imported") {
+        updateSchedule("Timetable imported") {
             val stream = getApplication<Application>().contentResolver.openInputStream(uri)
                 ?: throw IOException("Could not open the timetable file")
             val json = stream.bufferedReader().use { reader ->
@@ -413,7 +438,7 @@ class MainViewModel(
                     val count = reader.read(buffer)
                     if (count == -1) break
                     if (content.length + count > 1_048_576) {
-                        throw IOException("The timetable JSON is too large")
+                        throw IOException("This timetable file is too large.")
                     }
                     content.append(buffer, 0, count)
                 }
@@ -442,14 +467,125 @@ class MainViewModel(
                 } else {
                     schedulePreferences.edit().remove("signed_in_source").apply()
                 }
-                refreshAll()
+                recordingDataGate.publishSnapshot {
+                    _ui.update { it.copy(selectedCourseOverride = null, scheduleSourceInput = sourceUrl.orEmpty()) }
+                    refreshAllLocked()
+                }
                 _ui.update { it.copy(isSyncing = false, statusMessage = successMessage) }
             } else {
                 val message = response?.optString("error")?.takeIf { it.isNotBlank() }
-                    ?: result.exceptionOrNull()?.message ?: "Could not update the timetable"
+                    ?: result.exceptionOrNull()?.message ?: "Couldn't update the timetable"
                 _ui.update {
                     it.copy(isSyncing = false, statusMessage = message)
                 }
+            }
+        }
+    }
+
+    fun clearTimetable() {
+        if (_ui.value.isSyncing || recorderState.value.isRecording) return
+        _ui.update { it.copy(isSyncing = true, statusMessage = null) }
+        viewModelScope.launch(Dispatchers.IO) {
+            val result = runCatching { parseCoreJson(RustCore.clearSchedule()) }
+            val response = result.getOrNull()
+            if (response?.optBoolean("ok") == true) {
+                schedulePreferences.edit().remove("signed_in_source").apply()
+                recordingDataGate.publishSnapshot {
+                    _ui.update {
+                        it.copy(schedule = null, currentClass = null, selectedCourseOverride = null,
+                            scheduleSourceInput = AppDefaults.SCHEDULE_URL)
+                    }
+                    refreshAllLocked()
+                }
+                _ui.update { it.copy(isSyncing = false, statusMessage = "Timetable cleared") }
+            } else {
+                val error = response?.optString("error")?.takeIf { it.isNotBlank() }
+                    ?: "Couldn't clear the timetable"
+                _ui.update { it.copy(isSyncing = false, statusMessage = error) }
+            }
+        }
+    }
+
+    fun changeManualClass(change: com.ryno.classrecorder.ui.screens.ManualClassChange, onResult: (String?) -> Unit) {
+        // Shares the import busy gate, but never clears the authenticated source preference.
+        if (_ui.value.isSyncing) {
+            onResult("Wait for the timetable update to finish")
+            return
+        }
+        change.validationError()?.let { onResult(it); return }
+        _ui.update { it.copy(isSyncing = true, statusMessage = null) }
+        viewModelScope.launch {
+            val error = withContext(Dispatchers.IO) {
+                val result = runCatching { parseCoreJson(RustCore.changeManualClass(change.toJson())) }
+                val response = result.getOrNull()
+                if (response?.optBoolean("ok") == true) {
+                    // Publish from the same locked snapshot as foreground refresh and imports.
+                    recordingDataGate.publishSnapshot { refreshAllLocked() }
+                    null
+                } else response?.optString("error")?.takeIf { it.isNotBlank() }
+                    ?: result.exceptionOrNull()?.message ?: "Couldn't save class"
+            }
+            _ui.update { it.copy(isSyncing = false,
+                statusMessage = if (error == null) {
+                    if (change.delete) "Class removed" else "Class saved"
+                } else null) }
+            onResult(error)
+        }
+    }
+
+    /** Replace with the explicitly selected, reviewed screenshot timetable. */
+    fun replaceScreenshotClasses(changes: List<com.ryno.classrecorder.ui.screens.ManualClassChange>, onResult: (String?) -> Unit) {
+        if (_ui.value.isSyncing) {
+            onResult("Wait for the timetable update to finish")
+            return
+        }
+        if (changes.isEmpty() || changes.size > 128 || changes.any { it.delete || it.slot != null }) {
+            onResult("Select classes to import")
+            return
+        }
+        changes.firstNotNullOfOrNull { it.validationError() }?.let { onResult(it); return }
+        _ui.update { it.copy(isSyncing = true, statusMessage = null) }
+        viewModelScope.launch {
+            val error = withContext(Dispatchers.IO) {
+                val result = runCatching {
+                    val json = JSONArray().apply { changes.forEach { put(JSONObject(it.toJson())) } }
+                    parseCoreJson(RustCore.replaceManualClasses(json.toString()))
+                }
+                val response = result.getOrNull()
+                if (response?.optBoolean("ok") == true) {
+                    schedulePreferences.edit().remove("signed_in_source").apply()
+                    recordingDataGate.publishSnapshot {
+                        _ui.update { it.copy(scheduleSourceInput = AppDefaults.SCHEDULE_URL, selectedCourseOverride = null) }
+                        refreshAllLocked()
+                    }
+                    null
+                } else response?.optString("error")?.takeIf { it.isNotBlank() }
+                    ?: result.exceptionOrNull()?.message ?: "Couldn't import timetable"
+            }
+            _ui.update { it.copy(isSyncing = false,
+                statusMessage = if (error == null) { if (changes.size == 1) "Imported 1 class" else "Imported ${changes.size} classes" } else null) }
+            onResult(error)
+        }
+    }
+
+    // Keep rapid choices ordered, and capture the ID from the picker, not the current take.
+    private val courseAssignmentWrites = kotlinx.coroutines.sync.Mutex()
+
+    fun assignActiveRecordingCourse(recordingId: String, course: CourseSlot?, slot: String = "") {
+        viewModelScope.launch {
+            courseAssignmentWrites.withLock {
+                val saved = try {
+                    withContext(Dispatchers.IO) {
+                        RecordingService.assignActiveRecordingCourse(recordingId, course, slot)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    android.util.Log.w("LectureShelf", "Recording class assignment failed", e)
+                    showMessage("Couldn't change the course for this recording.")
+                    return@withLock
+                }
+                if (saved) refreshAll() else showMessage("That recording has ended.")
             }
         }
     }
@@ -458,10 +594,17 @@ class MainViewModel(
         _ui.update { it.copy(selectedCourseOverride = course) }
     }
 
+    private fun recordingStartupReady(): Boolean {
+        if (recordingDataGate.startupReady) return true
+        showMessage("Checking interrupted recordings. Try again in a moment.")
+        return false
+    }
+
     fun startRecording() {
+        if (!recordingStartupReady() || recorderState.value.isRecording) return
         val app = getApplication<Application>()
         if (!AndroidAudioInputMonitor.hasRecordAudioPermission(app)) {
-            showMessage("Microphone permission required before recording")
+            showMessage("Allow microphone access to record.")
             return
         }
         val course = _ui.value.selectedCourseOverride
@@ -476,13 +619,14 @@ class MainViewModel(
     }
 
     fun startRecordingForCourse(course: CourseSlot, slot: String = "") {
+        if (!recordingStartupReady()) return
         if (recorderState.value.isRecording) {
-            showMessage("Stop the active recording first")
+            showMessage("Stop the current recording first.")
             return
         }
         val app = getApplication<Application>()
         if (!AndroidAudioInputMonitor.hasRecordAudioPermission(app)) {
-            showMessage("Microphone permission required before recording")
+            showMessage("Allow microphone access to record.")
             return
         }
         val json = JSONObject().apply {
@@ -507,11 +651,30 @@ class MainViewModel(
         RecordingService.togglePause(getApplication())
     }
 
+    // Enter on Main so a quick "add mark, add caption" pair reaches SQLite in order.
+    private val captureMarkWrites = kotlinx.coroutines.sync.Mutex()
+
+    fun addCaptureMark(id: String, positionMs: Long, caption: String) {
+        viewModelScope.launch {
+            captureMarkWrites.withLock {
+                withContext(Dispatchers.IO) {
+                    val stamp = CaptureMarks.formatLine(positionMs, "")
+                    val response = parseCoreJson(RustCore.captureMark(id, stamp, CaptureMarks.cleanCaption(caption)))
+                    if (response?.optBoolean("ok") != true) {
+                        _ui.update { it.copy(statusMessage = response?.optString("error") ?: "Couldn't save timestamped note") }
+                    } else {
+                        refreshAll()
+                    }
+                }
+            }
+        }
+    }
+
     fun updateNotes(id: String, notes: String, tags: List<String>) {
         viewModelScope.launch(Dispatchers.IO) {
             val res = parseCoreJson(RustCore.updateRecordingNotes(id, notes, JSONArray(tags).toString()))
             if (res?.optBoolean("ok") != true) {
-                val msg = res?.optString("error")?.ifBlank { null } ?: "Failed to update notes"
+                val msg = res?.optString("error")?.ifBlank { null } ?: "Couldn't update notes"
                 _ui.update { it.copy(statusMessage = msg) }
             }
             refreshAll()
@@ -519,8 +682,9 @@ class MainViewModel(
     }
 
     fun prepareExport(target: ExportTarget, format: ExportFormat = ExportFormat.ZIP) {
-        pendingExportTarget = target
-        pendingExportFormat = format
+        val request = RecordingExportSelection.prepare(target, format, _ui.value.recordings)
+        if (request == null) savedStateHandle.remove<ArrayList<String>>(RecordingExportSelection.SAVED_KEY)
+        else savedStateHandle[RecordingExportSelection.SAVED_KEY] = request.encode()
     }
 
     fun exportSingleRecording(recording: RecordingRecord, destUri: Uri, onComplete: () -> Unit = {}) {
@@ -547,7 +711,7 @@ class MainViewModel(
                 )
                 val msg = formatExportResultMessage(result)
                 _ui.update { it.copy(exportProgress = null, statusMessage = msg) }
-                completed = true
+                completed = result is ExportResult.Success
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 _ui.update { it.copy(statusMessage = e.message ?: "Export failed") }
@@ -563,8 +727,14 @@ class MainViewModel(
 
     fun exportRecordings(destUri: Uri, onComplete: () -> Unit = {}) {
         if (!exportBusy.compareAndSet(false, true)) return
-        val target = pendingExportTarget
-        val format = pendingExportFormat
+        val request = RecordingExportSelection.decode(
+            savedStateHandle.remove<ArrayList<String>>(RecordingExportSelection.SAVED_KEY)
+        )
+        if (request == null) {
+            exportBusy.set(false)
+            _ui.update { it.copy(statusMessage = "Select the recordings again to export them.") }
+            return
+        }
         viewModelScope.launch(Dispatchers.IO) {
             var completed = false
             try {
@@ -574,15 +744,10 @@ class MainViewModel(
                         JsonModels.parseRecordings(recObj.optJSONArray("data"))
                     } else emptyList()
                 }
-                val recordings = when (target) {
-                    ExportTarget.All -> allRecordings
-                    is ExportTarget.Course -> allRecordings.filter {
-                        it.courseName.ifBlank { "Uncategorized" } == target.courseName
-                    }
-                    is ExportTarget.Selected -> allRecordings.filter { target.ids.contains(it.id) }
-                }
+                val recordings = request.resolve(allRecordings)
+                    ?: throw IOException("Selected recordings changed. Choose them again to export.")
                 _ui.update { it.copy(exportProgress = ExportProgress(0, recordings.size)) }
-                val result = if (format == ExportFormat.SINGLE_AUDIO && recordings.size == 1) {
+                val result = if (request.format == ExportFormat.SINGLE_AUDIO) {
                     RecordingExporter.exportSingleAudioToUri(
                         context = getApplication(),
                         destUri = destUri,
@@ -603,7 +768,7 @@ class MainViewModel(
                 }
                 val msg = formatExportResultMessage(result)
                 _ui.update { it.copy(exportProgress = null, statusMessage = msg) }
-                completed = true
+                completed = result is ExportResult.Success
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 _ui.update { it.copy(statusMessage = e.message ?: "Export failed") }
@@ -625,7 +790,7 @@ class MainViewModel(
             } else {
                 val unit = if (result.exportedCount == 1) "recording" else "recordings"
                 if (result.missingCount > 0) {
-                    "Exported ${result.exportedCount} $unit to ZIP (${result.missingCount} missing on disk)"
+                    "Exported ${result.exportedCount} $unit to ZIP (${result.missingCount} missing)"
                 } else {
                     "Exported ${result.exportedCount} $unit to ZIP"
                 }
@@ -638,7 +803,7 @@ class MainViewModel(
         viewModelScope.launch(Dispatchers.IO) {
             val res = parseCoreJson(RustCore.deleteRecording(id))
             if (res?.optBoolean("ok") != true) {
-                val msg = res?.optString("error")?.ifBlank { null } ?: "Failed to delete recording"
+                val msg = res?.optString("error")?.ifBlank { null } ?: "Couldn't delete recording"
                 _ui.update { it.copy(statusMessage = msg) }
             }
             refreshAll()
@@ -663,7 +828,7 @@ class MainViewModel(
                 val msg = if (failedCount == uniqueIds.size && lastError != null) {
                     lastError
                 } else {
-                    "Failed to delete $failedCount of ${uniqueIds.size} recordings"
+                    "Couldn't delete $failedCount of ${uniqueIds.size} recordings"
                 }
                 _ui.update { it.copy(statusMessage = msg) }
             }
@@ -675,11 +840,15 @@ class MainViewModel(
         deleteOriginals: Boolean,
         onSuccess: () -> Unit = {}
     ) {
-        if (orderedRecords.size < 2 || _ui.value.isCombining) return
+        if (!recordingStartupReady()) return
+        if (orderedRecords.size < 2 || _ui.value.isCombining ||
+            orderedRecords.any { it.status != "completed" } ||
+            orderedRecords.distinctBy { it.id }.size != orderedRecords.size) return
         _ui.update { it.copy(isCombining = true, statusMessage = null) }
         viewModelScope.launch(Dispatchers.IO) {
             val ctx = getApplication<Application>()
             var preparedId: String? = null
+            var ownedId: String? = null
             try {
                 AppRecordingBridge.ensureCoreInitialized(ctx)
                 val primary = orderedRecords.firstOrNull {
@@ -693,28 +862,39 @@ class MainViewModel(
                     put("slot", primary.slot)
                 }.toString()
 
-                val prepObj = parseCoreJson(RustCore.prepareRecording(overrideJson))
-                if (prepObj?.optBoolean("ok", false) != true) {
-                    throw IOException(
-                        prepObj?.optString("error")?.ifBlank { null } ?: "Failed to prepare combined recording"
-                    )
-                }
-                val destRec = JsonModels.parseRecording(prepObj.getJSONObject("data"))
+                val destRec = com.ryno.classrecorder.core.CaptureOwnership.prepare {
+                    val prepObj = parseCoreJson(RustCore.prepareRecording(overrideJson))
+                    if (prepObj?.optBoolean("ok", false) != true) {
+                        throw IOException(prepObj?.optString("error")?.ifBlank { null } ?: "Failed to prepare combined recording")
+                    }
+                    JsonModels.parseRecording(prepObj.getJSONObject("data"))
+                } ?: throw IOException("Failed to prepare combined recording")
+                ownedId = destRec.id
                 preparedId = destRec.id
 
-                val mergedDurationMs = RecordingMerger.mergeM4aFiles(
+                val layout = RecordingMerger.mergeWithLayout(
                     inputs = orderedRecords.map { File(it.filePath) },
                     outputFile = File(destRec.filePath)
                 )
 
-                RecordingFailsafe.completeWithRetry(ctx, destRec.id, mergedDurationMs)
-
-                val mergedNotes = RecordingMerger.mergeNotes(orderedRecords)
+                val mergedNotes = RecordingMerger.mergeNotes(orderedRecords, layout.offsetsMs)
                 val mergedTags = RecordingMerger.mergeTags(orderedRecords)
-                if (mergedNotes.isNotBlank() || mergedTags.isNotEmpty()) {
-                    RustCore.updateRecordingNotes(destRec.id, mergedNotes, JSONArray(mergedTags).toString())
-                }
-
+                RecordingMerger.commitBeforeSourceDeletion(
+                    complete = {
+                        RecordingFailsafe.completeWithRetry(ctx, destRec.id, layout.durationMs).also { ok ->
+                            // Pending completion has a valid output to replay; don't remove it.
+                            if (!ok) preparedId = null
+                        }
+                    },
+                    persistNotes = {
+                        (mergedNotes.isBlank() && mergedTags.isEmpty()) ||
+                            parseCoreJson(RustCore.updateRecordingNotes(destRec.id, mergedNotes, JSONArray(mergedTags).toString()))?.optBoolean("ok") == true
+                    },
+                    onCommitted = {
+                        // Never roll back the destination after deletion of any source may have begun.
+                        preparedId = null
+                    }
+                )
                 var failedDeletes = 0
                 if (deleteOriginals) {
                     orderedRecords.forEach { rec ->
@@ -729,7 +909,7 @@ class MainViewModel(
 
                 refreshAll()
                 val msg = if (failedDeletes > 0) {
-                    "Combined ${orderedRecords.size} recordings (failed to delete $failedDeletes originals)"
+                    "Combined ${orderedRecords.size} recordings, but couldn't delete $failedDeletes originals"
                 } else {
                     "Combined ${orderedRecords.size} recordings"
                 }
@@ -746,31 +926,46 @@ class MainViewModel(
                 _ui.update {
                     it.copy(
                         isCombining = false,
-                        statusMessage = e.message ?: "Failed to combine recordings"
+                        statusMessage = e.message ?: "Couldn't combine recordings"
                     )
                 }
+            } finally {
+                ownedId?.let { com.ryno.classrecorder.core.CaptureOwnership.release(it) }
+                _ui.update { it.copy(isCombining = false) }
             }
+        }
+    }
+
+    private fun applyAssistantAccess(enabled: Boolean, port: Int) {
+        val status = parseCoreJson(RustCore.getMcpStatus())
+            ?.takeIf { it.optBoolean("ok") }?.optJSONObject("data")
+        if (status != null && status.optBoolean("running") == enabled &&
+            (!enabled || status.optInt("port") == port)) return
+        val raw = if (enabled) RustCore.startMcpServer(port) else RustCore.stopMcpServer()
+        val result = parseCoreJson(raw)
+        if (result?.optBoolean("ok") != true) {
+            throw IOException(result?.optString("error")?.takeIf(String::isNotBlank) ?: "Couldn't change assistant access")
         }
     }
 
     fun toggleMcpServer(port: Int = AppDefaults.MCP_PORT) {
         if (!mcpToggleBusy.compareAndSet(false, true)) return
+        val enabled = !_ui.value.mcpStatus.running
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                if (_ui.value.mcpStatus.running) {
-                    val res = parseCoreJson(RustCore.stopMcpServer())
-                    if (res?.optBoolean("ok") == false) {
-                        _ui.update {
-                            it.copy(statusMessage = res.optString("error").ifBlank { "Failed to stop MCP" })
-                        }
-                    }
-                } else {
-                    val res = parseCoreJson(RustCore.startMcpServer(port))
-                    if (res?.optBoolean("ok") != true) {
-                        _ui.update {
-                            it.copy(statusMessage = res?.optString("error")?.ifBlank { null } ?: "MCP failed")
-                        }
-                    }
+                try {
+                    AssistantAccessGate.set(
+                        enabled,
+                        save = { allow ->
+                            if (!assistantPreferences.edit().putBoolean("allowed", allow).commit()) {
+                                throw IOException("Couldn’t save assistant access for the next launch")
+                            }
+                        },
+                        apply = { applyAssistantAccess(it, port) }
+                    )
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    showMessage(e.message ?: "Couldn't change assistant access")
                 }
                 val ip = detectLanIp()
                 _ui.update { it.copy(lanIp = ip) }
@@ -781,10 +976,12 @@ class MainViewModel(
         }
     }
 
+    // UI save/reset events arrive on main; enqueue both preference writes together in submission order.
+    private val filenameWrites = Dispatchers.IO.limitedParallelism(1)
     fun saveFilenameTemplate(template: String, dateFormat: String) {
         val cappedTemplate = template.trim().take(MAX_FILENAME_TEMPLATE_LENGTH)
-        val cleanDateFormat = dateFormat.trim()
-        viewModelScope.launch(Dispatchers.IO) {
+        val cleanDateFormat = com.ryno.classrecorder.ui.screens.RecordingNames.dateFormat(dateFormat)
+        viewModelScope.launch(filenameWrites) {
             val tmplRes = parseCoreJson(RustCore.setFilenameTemplate(cappedTemplate))
             val fmtRes = parseCoreJson(RustCore.setDateFormat(cleanDateFormat))
             if (tmplRes?.optBoolean("ok") == true && fmtRes?.optBoolean("ok") == true) {
@@ -798,7 +995,7 @@ class MainViewModel(
             } else {
                 val err = tmplRes?.takeIf { !it.optBoolean("ok") }?.optString("error")?.ifBlank { null }
                     ?: fmtRes?.takeIf { !it.optBoolean("ok") }?.optString("error")?.ifBlank { null }
-                    ?: "Failed to save filename format"
+                    ?: "Couldn't save filename format"
                 _ui.update { it.copy(statusMessage = err) }
             }
         }
@@ -853,7 +1050,7 @@ class MainViewModel(
                         _ui.update {
                             it.copy(
                                 updateState = it.updateState.copy(isChecking = false),
-                                statusMessage = if (manual) "Update check failed: ${res.message}" else it.statusMessage
+                                statusMessage = if (manual) res.message else it.statusMessage
                             )
                         }
                     }
@@ -918,7 +1115,11 @@ class MainViewModel(
                         _ui.update {
                             it.copy(
                                 updateState = it.updateState.copy(downloadProgress = null),
-                                statusMessage = "Download failed: ${err.message ?: "network error"}"
+                                statusMessage = when (err) {
+                                    is SecurityException -> err.message ?: "Couldn't verify the update. Installation blocked."
+                                    is IllegalStateException -> err.message ?: "Couldn't download the update. Try again."
+                                    else -> "Couldn't download the update. Check your connection and available storage, then try again."
+                                }
                             )
                         }
                     }
@@ -982,13 +1183,19 @@ class MainViewModel(
 
     companion object {
         const val DEFAULT_TAB_INDEX = 0
-        const val ROOT_TAB_COUNT = 3
-        const val KEY_SELECTED_TAB = "selected_tab"
+        const val ROOT_TAB_COUNT = 2
+        const val KEY_SELECTED_TAB = "mist_selected_tab"
+
+        // Former Recorder/Schedule pages both became Today; Library used to be tab 2.
+        fun migrateLegacyTab(index: Int?): Int = if (index == 2) 1 else DEFAULT_TAB_INDEX
         private const val MAX_FILENAME_TEMPLATE_LENGTH = 120
         private val SHARE_CODE_REGEX = Regex("^[A-Za-z0-9_-]{4,32}$")
 
         fun clampTabIndex(index: Int, tabCount: Int = ROOT_TAB_COUNT): Int =
             if (tabCount <= 0) DEFAULT_TAB_INDEX else index.coerceIn(0, tabCount - 1)
+
+        fun completedForLibrary(records: List<RecordingRecord>): List<RecordingRecord> =
+            records.filter { it.status == "completed" }
 
         fun shouldInterceptRootBack(currentTab: Int, overlayOpen: Boolean): Boolean =
             !overlayOpen && clampTabIndex(currentTab) != DEFAULT_TAB_INDEX

@@ -124,6 +124,7 @@ fun ScrubWaveformCanvas(
     onScrub: (Float) -> Unit,
     modifier: Modifier = Modifier,
     onScrubFinished: (() -> Unit)? = null,
+    enabled: Boolean = true,
     playedColor: Color = MaterialTheme.colorScheme.primary,
     unplayedColor: Color = ClassRecorderTheme.dshColors.textTertiary,
     playheadColor: Color = MaterialTheme.colorScheme.onSurface
@@ -142,14 +143,16 @@ fun ScrubWaveformCanvas(
             .defaultMinSize(minHeight = 64.dp)
             .semantics {
                 contentDescription = "Playback position $quantizedPercent percent"
-                setProgress { target ->
+                if (enabled) setProgress { target ->
+                    if (!target.isFinite()) return@setProgress false
                     val clamped = target.coerceIn(0f, 1f)
                     currentOnScrub(clamped)
                     currentOnScrubFinished?.invoke()
                     true
                 }
             }
-            .pointerInput(Unit) {
+            .pointerInput(enabled) {
+                if (!enabled) return@pointerInput
                 detectTapGestures { offset ->
                     if (size.width > 0) {
                         val frac = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
@@ -158,7 +161,8 @@ fun ScrubWaveformCanvas(
                     }
                 }
             }
-            .pointerInput(Unit) {
+            .pointerInput(enabled) {
+                if (!enabled) return@pointerInput
                 detectHorizontalDragGestures(
                     onDragStart = { start ->
                         if (size.width > 0) {
@@ -220,7 +224,8 @@ fun ScrubWaveformCanvas(
             )
         }
 
-        val clampedHeadX = playheadX.coerceIn(1.dp.toPx(), size.width - 1.dp.toPx())
+        val edge = minOf(1.dp.toPx(), size.width / 2f)
+        val clampedHeadX = playheadX.coerceIn(edge, size.width - edge)
         drawLine(
             color = playheadColor,
             start = Offset(clampedHeadX, size.height * 0.08f),

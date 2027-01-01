@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use crate::mcp::{McpServerHandle, McpState, RecordingController};
 use crate::schedule::{
     fetch_schedule, match_current_class, parse_schedule_json, CourseSlot, CurrentClassMatch,
-    MatchKind, UnifiedSchedule,
+    ManualClassChange, MatchKind, UnifiedSchedule,
 };
 use crate::storage::{build_recording_path_with_options, RecordingRecord, Storage};
 
@@ -277,14 +277,65 @@ pub extern "system" fn Java_com_ryno_classrecorder_core_RustCore_importScheduleJ
     })
 }
 
+#[no_mangle]
+pub extern "system" fn Java_com_ryno_classrecorder_core_RustCore_changeManualClass(
+    mut env: JNIEnv,
+    _class: JClass,
+    raw: JString,
+) -> jstring {
+    jni_guard_string(move || {
+        with_core(&mut env, |ctx, env| {
+            let raw = jstr(env, raw);
+            if raw.len() > 32 * 1024 { return err_json("Manual class details are too large".to_string()); }
+            match serde_json::from_str::<ManualClassChange>(&raw)
+                .map_err(|_| "Invalid manual class edit".to_string())
+                .and_then(|change| ctx.storage.change_manual_class(&change))
+            {
+                Ok(schedule) => ok_json(serde_json::to_value(schedule).unwrap_or(Value::Null)),
+                Err(error) => err_json(error),
+            }
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_ryno_classrecorder_core_RustCore_replaceManualClasses(
+    mut env: JNIEnv, _class: JClass, raw: JString,
+) -> jstring {
+    jni_guard_string(move || {
+        with_core(&mut env, |ctx, env| {
+            let raw = jstr(env, raw);
+            if raw.len() > 512 * 1024 { return err_json("Screenshot timetable details are too large"); }
+            match serde_json::from_str::<Vec<ManualClassChange>>(&raw)
+                .map_err(|_| "Invalid screenshot timetable review".to_string())
+                .and_then(|changes| ctx.storage.replace_manual_classes(&changes)) {
+                    Ok(schedule) => ok_json(serde_json::to_value(schedule).unwrap_or(Value::Null)),
+                    Err(error) => err_json(error),
+                }
+        })
+    })
+}
+
 fn save_schedule_result(storage: &Storage, result: Result<UnifiedSchedule, String>) -> Value {
     match result.and_then(|schedule| {
         storage.save_schedule(&schedule)?;
-        Ok(schedule)
+        storage.load_schedule()?.ok_or_else(|| "Saved timetable is unavailable".into())
     }) {
         Ok(schedule) => ok_json(serde_json::to_value(schedule).unwrap_or(Value::Null)),
         Err(error) => err_json(error),
     }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_ryno_classrecorder_core_RustCore_clearSchedule(
+    mut env: JNIEnv, _class: JClass,
+) -> jstring {
+    jni_guard_string(move || {
+        with_core(&mut env, |ctx, _| match ctx.storage.clear_schedule() {
+            Ok(()) => ok_json(Value::Null),
+            Err(error) => err_json(error),
+        })
+    })
 }
 
 #[no_mangle]
@@ -410,11 +461,29 @@ pub extern "system" fn Java_com_ryno_classrecorder_core_RustCore_prepareRecordin
             };
 
             match ctx.storage.insert_recording(&rec) {
-                Ok(()) => ok_json(serde_json::to_value(rec).unwrap_or(Value::Null)),
+                Ok(reserved) => ok_json(serde_json::to_value(reserved).unwrap_or(Value::Null)),
                 Err(e) => err_json(e),
             }
         })
     })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_ryno_classrecorder_core_RustCore_assignActiveRecordingCourse(
+    mut env: JNIEnv, _class: JClass, id: JString, name: JString, teacher: JString, room: JString, slot: JString,
+) -> jstring {
+    jni_guard_string(move || with_core(&mut env, |ctx, env| {
+        let id = jstr(env, id);
+        let name = if name.is_null() { None } else { Some(jstr(env, name)) };
+        let teacher = jstr(env, teacher);
+        let room = jstr(env, room);
+        let slot = jstr(env, slot);
+        let course = name.as_deref().map(|n| (n, teacher.as_str(), room.as_str(), slot.as_str()));
+        match ctx.storage.assign_active_recording_course(&id, course) {
+            Ok(()) => ok_json(Value::Null),
+            Err(e) => err_json(e),
+        }
+    }))
 }
 
 #[no_mangle]
@@ -479,6 +548,27 @@ pub extern "system" fn Java_com_ryno_classrecorder_core_RustCore_updateRecording
                 .update_recording_notes(&rec_id, Some(&notes_str), tags)
             {
                 Ok(rec) => ok_json(serde_json::to_value(rec).unwrap_or(Value::Null)),
+                Err(e) => err_json(e),
+            }
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_ryno_classrecorder_core_RustCore_captureMark(
+    mut env: JNIEnv,
+    _class: JClass,
+    id: JString,
+    stamp: JString,
+    caption: JString,
+) -> jstring {
+    jni_guard_string(move || {
+        with_core(&mut env, |ctx, env| {
+            let id = jstr(env, id);
+            let stamp = jstr(env, stamp);
+            let caption = jstr(env, caption);
+            match ctx.storage.capture_mark(&id, &stamp, &caption) {
+                Ok(()) => ok_json(Value::Null),
                 Err(e) => err_json(e),
             }
         })

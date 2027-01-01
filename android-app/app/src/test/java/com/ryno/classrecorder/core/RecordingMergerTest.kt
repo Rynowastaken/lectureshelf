@@ -48,6 +48,31 @@ class RecordingMergerTest {
     }
 
     @Test
+    fun timestampsAreRebasedAccordingToTheRealOrderedAudioLayout() {
+        val a = rec("a", 200L, notes = "[00:01] First")
+        val b = rec("b", 100L, notes = "Keep this line\n[00:03] Second")
+        assertEquals("[00:01] First\n\nKeep this line\n[01:04] Second",
+            RecordingMerger.mergeNotes(listOf(a,b), listOf(0L, 61_250L)))
+    }
+
+    @Test
+    fun failedFinalizationOrNotesNeverEnablesDeletionOfOriginals() {
+        for ((audioOk, notesOk) in listOf(false to true, true to false)) {
+            var mayDelete = false
+            var notesCalled = false
+            assertEquals(true, runCatching {
+                RecordingMerger.commitBeforeSourceDeletion(complete = { audioOk },
+                    persistNotes = { notesCalled = true; notesOk }, onCommitted = { mayDelete = true })
+            }.isFailure)
+            assertEquals(audioOk, notesCalled)
+            assertEquals(false, mayDelete)
+        }
+        var canDelete = false
+        RecordingMerger.commitBeforeSourceDeletion({ true }, { true }, { canDelete = true })
+        assertEquals(true, canDelete)
+    }
+
+    @Test
     fun mergeM4aFilesRejectsOutputMatchingInputCanonicalPath() {
         val dir = tempFolder.newFolder("audio")
         val sub = File(dir, "nested").apply { mkdirs() }

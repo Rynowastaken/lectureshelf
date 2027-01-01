@@ -16,6 +16,7 @@ import android.media.AudioManager
 import android.media.AudioRecordingConfiguration
 import android.media.AudioRouting
 import android.media.MediaRecorder
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -28,9 +29,13 @@ import androidx.core.content.ContextCompat
 import com.ryno.classrecorder.MainActivity
 import com.ryno.classrecorder.R
 import com.ryno.classrecorder.core.AppRecordingBridge
+import com.ryno.classrecorder.core.CourseSlot
+import com.ryno.classrecorder.core.CaptureOwnership
+import com.ryno.classrecorder.core.RecordingCheckpoint
 import com.ryno.classrecorder.core.JsonModels
 import com.ryno.classrecorder.core.MicrophonePreferences
 import com.ryno.classrecorder.core.RecordingFailsafe
+import com.ryno.classrecorder.core.RecordingLiveUpdatePolicy
 import com.ryno.classrecorder.core.RecordingRecord
 import com.ryno.classrecorder.core.RustCore
 import com.ryno.classrecorder.core.audio.ActiveMicState
@@ -87,10 +92,13 @@ class RecordingService : Service() {
     private var startJob: Job? = null
     private var disconnectWatchdogJob: Job? = null
     private var startGeneration: Long = 0L
+    private var lastCommandId: Int = 0
     private var btDisconnectedDuringStart: Boolean = false
     private var pendingPreparedRecordingId: String? = null
     private var startElapsedRealtimeMs: Long = 0L
     private var accumulatedMs: Long = 0L
+    // A dismissal on stock Android demotes only this recording; it never stops capture.
+    private var dismissedLiveUpdateId: String? = null
 
     private var sessionSelection: AudioInputSelection = AudioInputSelection.Auto
     private var sessionActiveMic: ActiveMicState = ActiveMicState.SystemDefault(null)
@@ -108,6 +116,13 @@ class RecordingService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lastCommandId = startId
+        // A notification (or queued command) from take A must not stop take B.
+        val expected = intent?.getStringExtra(EXTRA_RECORDING_ID)
+        if (expected != null && expected != _state.value.activeRecording?.id) {
+            if (!_state.value.isRecording && startJob?.isActive != true) stopSelfResult(startId)
+            return START_NOT_STICKY
+        }
         when (intent?.action) {
             ACTION_START -> {
                 val courseJson = intent.getStringExtra(EXTRA_COURSE_JSON) ?: "{}"
@@ -116,7 +131,14 @@ class RecordingService : Service() {
             ACTION_STOP -> stopInternal()
             ACTION_DISCARD -> discardInternal()
             ACTION_TOGGLE_PAUSE -> togglePauseInternal()
+            ACTION_DISMISS_LIVE_UPDATE -> lifecycleLock.withLock {
+                val id = _state.value.activeRecording?.id
+                if (id != null && id == expected && _state.value.isRecording) {
+                    dismissedLiveUpdateId = id
+                }
+            }
         }
+        if (!_state.value.isRecording && startJob?.isActive != true) stopSelfResult(startId)
         return START_NOT_STICKY
     }
 
@@ -149,6 +171,7 @@ class RecordingService : Service() {
         val locked = runCatching {
             lifecycleLock.tryLock(500L, TimeUnit.MILLISECONDS)
         }.getOrDefault(false)
+        if (!locked) return
         try {
             val current = _state.value
             if (!current.isRecording) return
@@ -204,6 +227,7 @@ class RecordingService : Service() {
         lifecycleLock.withLock {
             if (_state.value.isRecording || startJob?.isActive == true) return
 
+            dismissedLiveUpdateId = null
             createNotificationChannel()
             val hasMicPermission = ContextCompat.checkSelfPermission(
                 this,
@@ -212,33 +236,30 @@ class RecordingService : Service() {
             val initialCourseName = runCatching {
                 val obj = JSONObject(courseJson)
                 obj.optString("courseName", "").ifBlank { obj.optString("name", "") }
-            }.getOrDefault("").ifBlank { "Class Recording" }
+            }.getOrDefault("").ifBlank { "Lecture recording" }
 
             // Satisfy the FGS contract immediately before any disk/JNI/SQLite work.
             val fgStarted = startForegroundSafely(buildNotification(initialCourseName, isPaused = false))
             if (!hasMicPermission) {
-                _recorderEvents.tryEmit("Microphone permission required before recording")
+                _recorderEvents.tryEmit("Allow microphone access to record.")
                 if (fgStarted) stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return
             }
             if (!fgStarted) {
-                _recorderEvents.tryEmit("Unable to start recording in the background")
+                _recorderEvents.tryEmit("Can't start recording in the background. Open LectureShelf to start.")
                 stopSelf()
                 return
             }
 
             AppRecordingBridge.ensureCoreInitialized(this)
 
-            val prepRaw = runCatching { RustCore.prepareRecording(courseJson) }.getOrNull()
-            val prepObj = prepRaw?.let { runCatching { JSONObject(it) }.getOrNull() }
-            if (prepObj == null || !prepObj.optBoolean("ok", false)) {
-                _recorderEvents.tryEmit("Failed to prepare recording")
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
-                return
+            val rec = CaptureOwnership.prepare {
+                runCatching {
+                    val obj = JSONObject(RustCore.prepareRecording(courseJson))
+                    if (obj.optBoolean("ok")) JsonModels.parseRecording(obj.getJSONObject("data")) else null
+                }.getOrNull()
             }
-            val rec = runCatching { JsonModels.parseRecording(prepObj.getJSONObject("data")) }.getOrNull()
             if (rec == null) {
                 _recorderEvents.tryEmit("Failed to prepare recording")
                 stopForeground(STOP_FOREGROUND_REMOVE)
@@ -280,6 +301,7 @@ class RecordingService : Service() {
                                 cleanupAbortedStartLocked(rec.id)
                             } else {
                                 runCatching { RustCore.deleteRecording(rec.id) }
+                                CaptureOwnership.release(rec.id)
                             }
                             return@withLock
                         }
@@ -368,11 +390,7 @@ class RecordingService : Service() {
         preferredDevice: AudioDeviceInfo?,
         btTransport: BtTransportKind?
     ) {
-        val safeFallbackName = UiFormatters.sanitizePathSegment(
-            File(rec.filePath).name,
-            "recording_${rec.id}.m4a"
-        )
-        val fallbackPath = File(filesDir, "Recordings/Fallback/$safeFallbackName").absolutePath
+        val fallbackPath = RecordingFailsafe.fallbackFile(filesDir, rec.id).absolutePath
 
         var effectiveState = initialActiveState
         var effectivePreferred = preferredDevice
@@ -457,6 +475,8 @@ class RecordingService : Service() {
             pendingPreparedRecordingId = null
             activeInstance = null
             runCatching { RustCore.deleteRecording(rec.id) }
+            CaptureOwnership.release(rec.id)
+            _recorderEvents.tryEmit("Couldn't start recording. Check microphone access and available storage.")
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return
@@ -483,7 +503,7 @@ class RecordingService : Service() {
 
         // Probe routedDevice once immediately after start() in case the HAL doesn't fire
         // OnRoutingChangedListener for the initial route.
-        val initialRoutedDevice = resolveRoutedDevice(started.recorder.routedDevice)
+        val initialRoutedDevice = resolveRoutedDevice(runCatching { started.recorder.routedDevice }.getOrNull())
         val activeLabel = initialRoutedDevice?.displayName ?: sessionActiveMic.activeLabel
         val isExternalActive = initialRoutedDevice?.category?.isExternal ?: isExternalMicState(sessionActiveMic)
         val isFallback = sessionActiveMic is ActiveMicState.FallbackToDefault
@@ -504,9 +524,7 @@ class RecordingService : Service() {
             isExternalActiveMic = isExternalActive
         )
 
-        if (isFallback && fallbackNotice != null) {
-            refreshLiveNotificationLocked(rec.courseName, isPaused = false, elapsedMs = 0L)
-        }
+        refreshLiveNotificationLocked(rec.courseName, isPaused = false, elapsedMs = 0L)
 
         registerSessionDeviceMonitorLocked()
         registerAudioRecordingCallbackLocked()
@@ -520,6 +538,7 @@ class RecordingService : Service() {
         btDisconnectedDuringStart = false
         activeInstance = null
         runCatching { RustCore.deleteRecording(recordingId) }
+        CaptureOwnership.release(recordingId)
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
@@ -574,16 +593,16 @@ class RecordingService : Service() {
                 }
                 runCatching { mr.addOnRoutingChangedListener(listener, mainHandler) }
 
-                mr.setOnErrorListener { _, what, extra ->
+                mr.setOnErrorListener { source, what, extra ->
                     Log.e(TAG, "MediaRecorder error what=$what extra=$extra; saving partial recording")
-                    stopInternal()
+                    stopInternal(expectedRecorder = source)
                 }
-                mr.setOnInfoListener { _, what, _ ->
+                mr.setOnInfoListener { source, what, _ ->
                     if (what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_FILESIZE_REACHED ||
                         what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_DURATION_REACHED
                     ) {
                         Log.w(TAG, "MediaRecorder limit reached ($what); finalizing recording")
-                        stopInternal()
+                        stopInternal(expectedRecorder = source)
                     }
                 }
                 mr.prepare()
@@ -665,7 +684,7 @@ class RecordingService : Service() {
                     if (isSilenced && !lastSilencedNotified) {
                         lastSilencedNotified = true
                         Log.w(TAG, "Active recording silenced by another app or call")
-                        _recorderEvents.tryEmit("Microphone silenced by another app or call")
+                        _recorderEvents.tryEmit("Microphone muted by another app or call")
                     } else if (!isSilenced) {
                         lastSilencedNotified = false
                     }
@@ -770,14 +789,14 @@ class RecordingService : Service() {
             isExternalActiveMic = isExternal
         )
 
-        val courseName = current.activeRecording?.courseName ?: "Class Recording"
+        val courseName = current.activeRecording?.courseName ?: "Lecture recording"
         val elapsed = currentElapsedMsLocked(isPaused)
         refreshLiveNotificationLocked(courseName, isPaused, elapsed)
 
         val eventMsg = if (isPaused) {
-            "${fallback.savedName} disconnected · Will resume on Default"
+            "${fallback.savedName} disconnected · Will resume on default mic"
         } else {
-            "${fallback.savedName} disconnected · Switched to Default mic"
+            "${fallback.savedName} disconnected · Switched to default mic"
         }
         _recorderEvents.tryEmit(eventMsg)
 
@@ -794,6 +813,7 @@ class RecordingService : Service() {
     private fun armDisconnectStallWatchdogLocked(disconnectedName: String) {
         disconnectWatchdogJob?.cancel()
         val path = activeOutputPath ?: return
+        val watchedRecorder = recorder ?: return
         disconnectWatchdogJob = scope.launch(Dispatchers.IO) {
             val sizeBefore = runCatching { File(path).length() }.getOrDefault(0L)
             delay(DISCONNECT_STALL_TIMEOUT_MS)
@@ -808,8 +828,8 @@ class RecordingService : Service() {
             }
             if (stalled) {
                 Log.w(TAG, "Recorder stalled after $disconnectedName disconnected; finalizing safely")
-                _recorderEvents.tryEmit("$disconnectedName disconnected · Saved recording")
-                stopInternal()
+                _recorderEvents.tryEmit("$disconnectedName disconnected · Saving recording")
+                stopInternal(expectedRecorder = watchedRecorder)
             }
         }
     }
@@ -848,45 +868,25 @@ class RecordingService : Service() {
                 current.activeRecording?.let { rec ->
                     RecordingFailsafe.saveCheckpoint(filesDir, rec.id, activeOutputPath ?: rec.filePath, elapsed)
                 }
-                val courseName = current.activeRecording?.courseName ?: "Class Recording"
+                val courseName = current.activeRecording?.courseName ?: "Lecture recording"
                 refreshLiveNotificationLocked(courseName, _state.value.isPaused, elapsed)
             } catch (e: Exception) {
                 Log.e(TAG, "Pause/resume failed (isPaused=${current.isPaused}): ${e.message}", e)
                 if (current.isPaused) {
                     // MediaRecorder.resume() can fail if the external mic detached while paused.
                     // Finalize cleanly so the captured audio before pause is preserved.
-                    _recorderEvents.tryEmit("Couldn't resume recording · Saved audio captured so far")
+                    _recorderEvents.tryEmit("Couldn't resume recording · Saving what was recorded so far")
                     stopInternal()
                 }
             }
         }
     }
 
-    private fun copyFallbackAtomically(src: File, dst: File): Boolean {
-        if (!src.exists() || src.length() <= 0L) return false
-        val expectedLen = src.length()
-        val parent = dst.parentFile ?: return false
-        parent.mkdirs()
-        val prefix = "${dst.name}.".let { if (it.length >= 3) it else "${it}tmp" }
-        val tmp = File.createTempFile(prefix, ".tmp", parent)
-        return try {
-            src.copyTo(tmp, overwrite = true)
-            if (tmp.length() == expectedLen && tmp.renameTo(dst) && dst.exists() && dst.length() == expectedLen) {
-                runCatching { src.delete() }
-                true
-            } else {
-                runCatching { tmp.delete() }
-                false
-            }
-        } catch (e: Throwable) {
-            Log.w(TAG, "Atomic fallback copy failed from ${src.path} to ${dst.path}: ${e.message}")
-            runCatching { tmp.delete() }
-            false
-        }
-    }
-
-    private fun stopInternal() {
+    private fun stopInternal(expectedRecorder: MediaRecorder? = null) {
+        var finishingCommand = 0
         val stopSnapshot: Triple<RecordingRecord?, String?, Long>? = lifecycleLock.withLock {
+            if (expectedRecorder != null && expectedRecorder !== recorder) return
+            finishingCommand = lastCommandId
             val wasStarting = startJob?.isActive == true
             if (wasStarting) {
                 startGeneration++
@@ -932,32 +932,34 @@ class RecordingService : Service() {
         val appFilesDir = filesDir
         finalizationScope.launch {
             try {
-                if (recordedPath != null && recordedPath != rec.filePath) {
-                    val src = File(recordedPath)
-                    val dst = File(rec.filePath)
-                    if (src.exists() && src.length() > 0L) {
-                        copyFallbackAtomically(src, dst)
+                val captured = File(recordedPath ?: rec.filePath)
+                val checkpoint = RecordingCheckpoint(rec.id, captured.absolutePath, totalMs)
+                val finalFile = RecordingFailsafe.resolveOrRecoverAudioFile(appFilesDir, rec, checkpoint)
+                if (finalFile == null) {
+                    if (captured.isFile && captured.length() == 0L) {
+                        RecordingFailsafe.clearCheckpoint(appFilesDir, rec.id)
+                        runCatching { RustCore.deleteRecording(rec.id) }
+                        _recorderEvents.tryEmit("No audio was recorded")
+                    } else {
+                        // Keep the owned fallback AND the unfinished DB row. A later
+                        // startup retries when storage is available; never publish a broken path.
+                        _recorderEvents.tryEmit("Storage unavailable. Reopen the app when storage is available.")
                     }
-                }
-                val finalFile = if (File(rec.filePath).let { it.exists() && it.length() > 0L }) {
-                    File(rec.filePath)
-                } else {
-                    File(recordedPath ?: rec.filePath)
-                }
-                if (!finalFile.exists() || finalFile.length() == 0L) {
-                    RecordingFailsafe.clearCheckpoint(appFilesDir, rec.id)
-                    runCatching { RustCore.deleteRecording(rec.id) }
                 } else {
                     val probedMs = RecordingFailsafe.probeAudioDurationMs(finalFile.absolutePath) ?: 0L
                     val finalDurationMs = maxOf(totalMs, probedMs)
                     RecordingFailsafe.completeWithRetry(appContext, rec.id, finalDurationMs)
                 }
+            } catch (e: Exception) {
+                Log.w(TAG, "Could not finalize recording; retaining recovery state", e)
+                _recorderEvents.tryEmit("Couldn't finish saving. LectureShelf will try again next time you open it.")
             } finally {
+                CaptureOwnership.release(rec.id)
                 _finishedEvents.tryEmit(Unit)
                 mainHandler.post {
                     lifecycleLock.withLock {
                         if (!_state.value.isRecording && startJob?.isActive != true) {
-                            stopSelf()
+                            stopSelfResult(finishingCommand)
                         }
                     }
                 }
@@ -998,7 +1000,9 @@ class RecordingService : Service() {
                     runCatching { File(recordedPath).delete() }
                 }
                 AppRecordingBridge.ensureCoreInitialized(this)
-                RustCore.deleteRecording(rec.id)
+                try {
+                    RustCore.deleteRecording(rec.id)
+                } finally { CaptureOwnership.release(rec.id) }
             }
 
             _state.value = RecorderState()
@@ -1038,11 +1042,11 @@ class RecordingService : Service() {
     private fun formatFallbackNotice(state: ActiveMicState): String? {
         val fb = state as? ActiveMicState.FallbackToDefault ?: return null
         return when {
-            fb.preferredReconnectedWhileLatched -> "Using Default for this take · ${fb.savedName} ready next"
-            fb.reason == MicFallbackReason.BLUETOOTH_PERMISSION_DENIED -> "Bluetooth permission needed · Using Default"
-            fb.reason == MicFallbackReason.DISCONNECTED_WHILE_PAUSED -> "${fb.savedName} disconnected · Will resume on Default"
-            fb.reason == MicFallbackReason.DISCONNECTED_MID_RECORDING -> "${fb.savedName} disconnected · Using Default"
-            else -> "${fb.savedName} unavailable · Using Default"
+            fb.preferredReconnectedWhileLatched -> "Using default mic now · ${fb.savedName} ready next"
+            fb.reason == MicFallbackReason.BLUETOOTH_PERMISSION_DENIED -> "Bluetooth access needed · Using default mic"
+            fb.reason == MicFallbackReason.DISCONNECTED_WHILE_PAUSED -> "${fb.savedName} disconnected · Will resume on default mic"
+            fb.reason == MicFallbackReason.DISCONNECTED_MID_RECORDING -> "${fb.savedName} disconnected · Using default mic"
+            else -> "${fb.savedName} unavailable · Using default mic"
         }
     }
 
@@ -1051,16 +1055,20 @@ class RecordingService : Service() {
         isPaused: Boolean,
         elapsedMs: Long
     ) {
-        val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(
-            notificationIdFor(this),
-            buildNotification(
-                courseName = courseName,
-                isPaused = isPaused,
-                elapsedMs = elapsedMs,
-                fallbackSubtitle = _state.value.micFallbackNotice
+        // Notification presentation is optional; a failed OEM/SystemUI update must
+        // never abort an active capture or a successful recorder.resume().
+        runCatching {
+            val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(
+                notificationIdFor(this),
+                buildNotification(
+                    courseName = courseName,
+                    isPaused = isPaused,
+                    elapsedMs = elapsedMs,
+                    fallbackSubtitle = _state.value.micFallbackNotice
+                )
             )
-        )
+        }.onFailure { Log.w(TAG, "Could not refresh recording notification", it) }
     }
 
     private fun startCheckpointLoop() {
@@ -1068,14 +1076,15 @@ class RecordingService : Service() {
         checkpointJob = scope.launch(Dispatchers.IO) {
             while (true) {
                 delay(10_000)
-                val snapshot = lifecycleLock.withLock {
+                val keepGoing = lifecycleLock.withLock {
                     val cur = _state.value
-                    if (!cur.isRecording) return@withLock null
-                    val rec = cur.activeRecording ?: return@withLock null
-                    val elapsed = currentElapsedMsLocked(cur.isPaused)
-                    Triple(rec.id, activeOutputPath ?: rec.filePath, elapsed)
-                } ?: break
-                RecordingFailsafe.saveCheckpoint(filesDir, snapshot.first, snapshot.second, snapshot.third)
+                    val rec = cur.activeRecording
+                    if (!cur.isRecording || rec == null) return@withLock false
+                    RecordingFailsafe.saveCheckpoint(filesDir, rec.id, activeOutputPath ?: rec.filePath,
+                        currentElapsedMsLocked(cur.isPaused))
+                    true
+                }
+                if (!keepGoing) break
             }
         }
     }
@@ -1120,7 +1129,7 @@ class RecordingService : Service() {
         val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
         val channel = NotificationChannel(
             CHANNEL_ID,
-            "Active Recording",
+            "Active recording",
             NotificationManager.IMPORTANCE_DEFAULT
         ).apply {
             description = "Live recording status and timer"
@@ -1145,91 +1154,124 @@ class RecordingService : Service() {
             },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val stopIntent = PendingIntent.getService(
-            this,
-            1,
-            Intent(this, RecordingService::class.java).apply { action = ACTION_STOP },
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        val id = _state.value.activeRecording?.id.orEmpty()
+        fun command(actionName: String, request: Int) = PendingIntent.getService(
+            this, request, Intent(this, RecordingService::class.java).apply {
+                action = actionName
+                putExtra(EXTRA_RECORDING_ID, id)
+                data = Uri.Builder().scheme("lectureshelf-control").authority("capture")
+                    .appendPath(id).appendPath(actionName).build()
+            }, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val pauseIntent = PendingIntent.getService(
-            this,
-            2,
-            Intent(this, RecordingService::class.java).apply { action = ACTION_TOGGLE_PAUSE },
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-        val discardIntent = PendingIntent.getService(
-            this,
-            3,
-            Intent(this, RecordingService::class.java).apply { action = ACTION_DISCARD },
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
+        val stopIntent = command(ACTION_STOP, 1)
+        val pauseIntent = command(ACTION_TOGGLE_PAUSE, 2)
+        // Discard is available in-app with an explicit confirmation, not as
+        // an irreversible one-tap action on the lock screen.
 
         val shortChip = if (isPaused) "Paused" else UiFormatters.formatDuration(elapsedMs)
         val contentText = when {
             !fallbackSubtitle.isNullOrBlank() -> fallbackSubtitle
             isPaused -> "Tap Resume to continue"
-            else -> "Saving to $courseName/"
+            else -> "Saving to $courseName"
         }
 
-        val builder = Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle(if (isPaused) "Paused • $courseName" else "Recording • $courseName")
-            .setContentText(contentText)
-            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .setColor(0xFFB3261E.toInt())
-            .setColorized(true)
-            .setCategory(Notification.CATEGORY_PROGRESS)
-            .setVisibility(Notification.VISIBILITY_PUBLIC)
-            .setShowWhen(true)
-            .setWhen(System.currentTimeMillis() - elapsedMs)
-            .setUsesChronometer(!isPaused)
-            .setContentIntent(openIntent)
-            .addAction(
-                Notification.Action.Builder(
-                    Icon.createWithResource(
-                        this,
-                        if (isPaused) R.drawable.ic_notif_resume else R.drawable.ic_notif_pause
-                    ),
-                    if (isPaused) "Resume" else "Pause",
-                    pauseIntent
-                ).build()
-            )
-            .addAction(
-                Notification.Action.Builder(
-                    Icon.createWithResource(this, R.drawable.ic_notif_stop),
-                    "Stop",
-                    stopIntent
-                ).build()
-            )
-            .addAction(
-                Notification.Action.Builder(
-                    Icon.createWithResource(this, R.drawable.ic_notif_delete),
-                    "Delete",
-                    discardIntent
-                ).build()
-            )
+        // The initial foreground notification must always post immediately while the
+        // microphone/route is being prepared. Promotion is only requested for a real take.
+        val sdk = Build.VERSION.SDK_INT
+        val activeTake = _state.value.isRecording && id.isNotBlank()
+        val dismissedThisTake = activeTake && dismissedLiveUpdateId == id
+        val platformAllows = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA &&
+            RecordingLiveUpdatePolicy.mayCheckPlatform(
+                sdk, Build.MANUFACTURER, Build.BRAND, activeTake) && !dismissedThisTake) {
+            runCatching {
+                val manager = getSystemService(NotificationManager::class.java)
+                manager != null && manager.areNotificationsEnabled() &&
+                    manager.canPostPromotedNotifications() &&
+                    (manager.getNotificationChannel(CHANNEL_ID)?.importance
+                        ?: NotificationManager.IMPORTANCE_NONE) > NotificationManager.IMPORTANCE_MIN
+            }.getOrDefault(false)
+        } else false
+        val route = RecordingLiveUpdatePolicy.route(sdk, Build.MANUFACTURER, Build.BRAND,
+            activeTake, platformAllows, dismissedThisTake)
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA) {
-            val extras = Bundle().apply {
-                putBoolean("android.requestPromotedOngoing", true)
-            }
-            builder.addExtras(extras)
-            builder.setShortCriticalText(shortChip)
+        fun baseBuilder(colorized: Boolean, body: String = contentText, showWhen: Boolean = true) =
+            Notification.Builder(this, CHANNEL_ID)
+                .setContentTitle(if (isPaused) "Paused • $courseName" else "Recording • $courseName")
+                .setContentText(body)
+                .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setColor(0xFFB3261E.toInt())
+                .setColorized(colorized)
+                .setCategory(Notification.CATEGORY_PROGRESS)
+                .setVisibility(Notification.VISIBILITY_PUBLIC)
+                .setShowWhen(showWhen)
+                .setWhen(System.currentTimeMillis() - elapsedMs.coerceAtLeast(0L))
+                .setUsesChronometer(RecordingLiveUpdatePolicy.useChronometer(isPaused))
+                .setContentIntent(openIntent)
+                .addAction(
+                    Notification.Action.Builder(
+                        Icon.createWithResource(
+                            this,
+                            if (isPaused) R.drawable.ic_notif_resume else R.drawable.ic_notif_pause
+                        ),
+                        if (isPaused) "Resume" else "Pause",
+                        pauseIntent
+                    ).build()
+                )
+                .addAction(
+                    Notification.Action.Builder(
+                        Icon.createWithResource(this, R.drawable.ic_notif_stop),
+                        "Stop",
+                        stopIntent
+                    ).build()
+                )
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA && route == RecordingLiveUpdatePolicy.Route.AndroidLiveUpdate) {
+            // API 36 supports requesting promotion via the documented Bundle extra.
+            // Do NOT set FLAG_PROMOTED_ONGOING: SystemUI alone decides eligibility.
+            // No synthetic progress bar or custom RemoteViews; capture has no known end.
+            val live = runCatching {
+                val body = if (isPaused) {
+                    "Paused at ${UiFormatters.formatDuration(elapsedMs)} · $contentText"
+                } else contentText
+                val builder = baseBuilder(colorized = false, body = body, showWhen = !isPaused)
+                    .addExtras(Bundle().apply {
+                        putBoolean(RecordingLiveUpdatePolicy.REQUEST_PROMOTED_ONGOING, true)
+                    })
+                    .setDeleteIntent(command(ACTION_DISMISS_LIVE_UPDATE, 3))
+                RecordingLiveUpdatePolicy.platformCriticalText(isPaused)?.let { builder.setShortCriticalText(it) }
+                builder.build().takeIf { it.hasPromotableCharacteristics() }
+            }.onFailure { Log.w(TAG, "Live Update unavailable; using normal notification", it) }.getOrNull()
+            if (live != null) return live
         }
 
-        builder.addExtras(
-            buildHyperOsFocusExtras(
-                courseName = courseName,
-                isPaused = isPaused,
-                elapsedMs = elapsedMs,
-                pauseIntent = pauseIntent,
-                stopIntent = stopIntent
+        // Preserve the exact existing HyperOS Focus UI (including its private extras,
+        // palette, quick actions, and legacy promotion marker). Older Android and
+        // unavailable/disabled platform promotion retain a normal foreground notification.
+        val builder = baseBuilder(colorized = true)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA && route == RecordingLiveUpdatePolicy.Route.XiaomiFocus) {
+            runCatching {
+                builder.addExtras(Bundle().apply {
+                    putBoolean(RecordingLiveUpdatePolicy.REQUEST_PROMOTED_ONGOING, true)
+                })
+                builder.setShortCriticalText(shortChip)
+            }.onFailure { Log.w(TAG, "HyperOS chip extension unavailable", it) }
+        }
+        runCatching {
+            builder.addExtras(
+                buildHyperOsFocusExtras(
+                    courseName = courseName,
+                    isPaused = isPaused,
+                    elapsedMs = elapsedMs,
+                    pauseIntent = pauseIntent,
+                    stopIntent = stopIntent
+                )
             )
-        )
-
+        }.onFailure { Log.w(TAG, "Focus extension unavailable; using normal notification", it) }
         val notification = builder.build()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA && route == RecordingLiveUpdatePolicy.Route.XiaomiFocus) {
+            // Existing Xiaomi-only compatibility behavior. Never set this flag for stock Android.
             notification.flags = notification.flags or Notification.FLAG_PROMOTED_ONGOING
         }
         return notification
@@ -1498,7 +1540,9 @@ class RecordingService : Service() {
         const val ACTION_STOP = "com.ryno.classrecorder.ACTION_STOP"
         const val ACTION_DISCARD = "com.ryno.classrecorder.ACTION_DISCARD"
         const val ACTION_TOGGLE_PAUSE = "com.ryno.classrecorder.ACTION_TOGGLE_PAUSE"
+        private const val ACTION_DISMISS_LIVE_UPDATE = "com.ryno.classrecorder.ACTION_DISMISS_LIVE_UPDATE"
         const val EXTRA_COURSE_JSON = "course_json"
+        private const val EXTRA_RECORDING_ID = "expected_recording_id"
 
         private val _state = MutableStateFlow(RecorderState())
         val state = _state.asStateFlow()
@@ -1516,14 +1560,46 @@ class RecordingService : Service() {
             }
             try {
                 ContextCompat.startForegroundService(context, intent)
+            } catch (e: SecurityException) {
+                Log.w(TAG, "Microphone permission or foreground access revoked", e)
+                _recorderEvents.tryEmit("Microphone access is off. Open LectureShelf to allow it.")
             } catch (e: IllegalStateException) {
                 Log.e(TAG, "Failed to start RecordingService in foreground", e)
-                _recorderEvents.tryEmit("Unable to start recording while app is in background")
+                _recorderEvents.tryEmit("Can't start recording in the background. Open LectureShelf to start.")
+            }
+        }
+
+        /**
+         * Called on IO. Serialize the DB write and the published metadata with stop/discard,
+         * pause and the ticker. Never reconfigure the active recorder or move its open file.
+         * A picker opened on take A cannot modify take B, even if its service is reused.
+         */
+        internal fun assignActiveRecordingCourse(recordingId: String, course: CourseSlot?, slot: String): Boolean {
+            val service = activeInstance ?: return false
+            return service.lifecycleLock.withLock {
+                val state = _state.value
+                val record = state.activeRecording
+                if (activeInstance !== service || !state.isRecording || record == null || record.id != recordingId)
+                    return@withLock false
+                val selectionSlot = if (course == null) "" else slot
+                val response = JSONObject(RustCore.assignActiveRecordingCourse(
+                    recordingId, course?.name, course?.teacher.orEmpty(), course?.room.orEmpty(), selectionSlot
+                ))
+                check(response.optBoolean("ok")) { "Could not save the recording class" }
+                val assigned = record.copy(courseName = course?.name ?: "Uncategorized",
+                    teacher = course?.teacher.orEmpty(), room = course?.room.orEmpty(), slot = selectionSlot)
+                _state.value = state.copy(activeRecording = assigned)
+                service.refreshLiveNotificationLocked(assigned.courseName, state.isPaused,
+                    service.currentElapsedMsLocked(state.isPaused))
+                true
             }
         }
 
         fun stop(context: Context) {
-            val intent = Intent(context, RecordingService::class.java).apply { action = ACTION_STOP }
+            val intent = Intent(context, RecordingService::class.java).apply {
+                action = ACTION_STOP
+                state.value.activeRecording?.id?.let { putExtra(EXTRA_RECORDING_ID, it) }
+            }
             try {
                 context.startService(intent)
             } catch (e: IllegalStateException) {
@@ -1537,7 +1613,10 @@ class RecordingService : Service() {
         }
 
         fun discard(context: Context) {
-            val intent = Intent(context, RecordingService::class.java).apply { action = ACTION_DISCARD }
+            val intent = Intent(context, RecordingService::class.java).apply {
+                action = ACTION_DISCARD
+                state.value.activeRecording?.id?.let { putExtra(EXTRA_RECORDING_ID, it) }
+            }
             try {
                 context.startService(intent)
             } catch (e: IllegalStateException) {
@@ -1551,7 +1630,10 @@ class RecordingService : Service() {
         }
 
         fun togglePause(context: Context) {
-            val intent = Intent(context, RecordingService::class.java).apply { action = ACTION_TOGGLE_PAUSE }
+            val intent = Intent(context, RecordingService::class.java).apply {
+                action = ACTION_TOGGLE_PAUSE
+                state.value.activeRecording?.id?.let { putExtra(EXTRA_RECORDING_ID, it) }
+            }
             try {
                 context.startService(intent)
             } catch (e: IllegalStateException) {

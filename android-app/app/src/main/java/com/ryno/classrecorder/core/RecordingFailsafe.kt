@@ -54,31 +54,35 @@ object RecordingFailsafe {
         }
     }
 
+    /** Never discard the only copy on an unavailable/detached destination volume. */
     internal fun moveFileAtomically(src: File, dst: File): Boolean {
-        if (!src.exists() || src.length() <= 0L) return false
-        if (runCatching { src.canonicalFile == dst.canonicalFile }.getOrDefault(false)) return true
-        val parent = dst.parentFile ?: return false
-        parent.mkdirs()
-        val expectedLen = src.length()
-        if ((!dst.exists() || dst.length() == 0L) && src.renameTo(dst) && dst.exists() && dst.length() == expectedLen) {
-            return true
-        }
-        val prefix = "${dst.name}.".let { if (it.length >= 3) it else "${it}tmp" }
-        val tmp = File.createTempFile(prefix, ".tmp", parent)
+        var tmp: File? = null
         return try {
-            src.copyTo(tmp, overwrite = true)
-            if (tmp.length() == expectedLen && tmp.renameTo(dst) && dst.exists() && dst.length() == expectedLen) {
-                runCatching { src.delete() }
-                true
-            } else {
-                runCatching { tmp.delete() }
-                false
-            }
-        } catch (_: Throwable) {
-            runCatching { tmp.delete() }
+            if (!src.isFile || src.length() <= 0L) return false
+            if (src.canonicalFile == dst.canonicalFile) return true
+            val parent = dst.parentFile ?: return false
+            if ((!parent.isDirectory && !parent.mkdirs()) || dst.isDirectory) return false
+            val expectedLen = src.length()
+            if (src.renameTo(dst)) return dst.isFile && dst.length() == expectedLen
+            // Cross-volume move: never expose a partial copy, including on ENOSPC.
+            val staged = File.createTempFile("lecture-", ".part", parent)
+            tmp = staged
+            src.copyTo(staged, overwrite = true)
+            if (staged.length() != expectedLen || !staged.renameTo(dst) ||
+                !dst.isFile || dst.length() != expectedLen) return false
+            src.delete()
+            true
+        } catch (_: Exception) {
             false
+        } finally {
+            tmp?.let { runCatching { it.delete() } }
         }
     }
+
+    // Two courses can use exactly the same custom filename. Do not let them
+    // overwrite each other's pending internal fallback when external storage is full.
+    internal fun fallbackFile(filesDir: File, id: String) =
+        File(filesDir, "Recordings/Fallback/${sha256Hex(id)}.m4a")
 
     internal fun resolveOrRecoverAudioFile(
         filesDir: File,
@@ -86,25 +90,24 @@ object RecordingFailsafe {
         checkpoint: RecordingCheckpoint?
     ): File? {
         val primary = File(rec.filePath)
-        if (primary.exists() && primary.length() > 0L) return primary
-
-        val rawName = primary.name
-        val sanitizedName = UiFormatters.sanitizePathSegment(rawName, "recording_${rec.id}.m4a")
-        val candidates = linkedSetOf<File>()
+        val ownedSources = linkedSetOf<File>()
         checkpoint?.takeIf { it.id == rec.id }?.filePath?.takeIf { it.isNotBlank() }?.let {
-            candidates.add(File(it))
+            ownedSources.add(File(it))
         }
-        candidates.add(File(filesDir, "Recordings/Fallback/$sanitizedName"))
-        if (rawName.isNotBlank() && rawName != sanitizedName) {
-            candidates.add(File(filesDir, "Recordings/Fallback/$rawName"))
-        }
+        ownedSources.add(fallbackFile(filesDir, rec.id))
+        // A failed prepare at the primary path may have left a nonempty header.
+        // Prefer the file that actually captured this particular take.
+        val owned = ownedSources.firstOrNull { it != primary && it.isFile && it.length() > 0L }
+        if (owned != null) return primary.takeIf { moveFileAtomically(owned, it) }
+        if (primary.isFile && primary.length() > 0L) return primary
 
-        for (candidate in candidates) {
-            if (candidate.exists() && candidate.length() > 0L) {
-                if (moveFileAtomically(candidate, primary)) {
-                    return primary
-                }
-            }
+        // Backward compatibility for older builds' name-based fallback.
+        val rawName = primary.name
+        val sanitized = UiFormatters.sanitizePathSegment(rawName, "recording_${rec.id}.m4a")
+        for (name in listOf(sanitized, rawName).distinct().filter { it.isNotBlank() }) {
+            val candidate = File(filesDir, "Recordings/Fallback/$name")
+            if (candidate.isFile && candidate.length() > 0L && moveFileAtomically(candidate, primary))
+                return primary
         }
         return null
     }
@@ -246,7 +249,7 @@ object RecordingFailsafe {
             val props = runCatching { decodeProperties(sidecar.readText()) }.getOrNull()
             val id = props?.getProperty("id", "").orEmpty()
             val durationMs = props?.getProperty("durationMs", "0")?.toLongOrNull() ?: 0L
-            if (id.isNotEmpty() && id != activeRecordingId) {
+            if (id.isNotEmpty() && id != activeRecordingId && !CaptureOwnership.inUse(id)) {
                 val ok = runCatching {
                     JSONObject(RustCore.completeRecording(id, durationMs)).optBoolean("ok", false)
                 }.getOrDefault(false)
@@ -265,7 +268,7 @@ object RecordingFailsafe {
         if (listObj?.optBoolean("ok", false) == true) {
             val recordings = JsonModels.parseRecordings(listObj.optJSONArray("data"))
             for (rec in recordings) {
-                if (rec.status != "recording" || rec.id == activeRecordingId) continue
+                if (rec.status != "recording" || rec.id == activeRecordingId || CaptureOwnership.inUse(rec.id)) continue
                 val file = resolveOrRecoverAudioFile(ctx.filesDir, rec, checkpoint)
                 if (file != null && file.exists() && file.length() > 0L) {
                     val probed = probeAudioDurationMs(file.absolutePath)
