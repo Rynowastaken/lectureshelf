@@ -295,7 +295,7 @@ internal fun rememberUniGentScreenshotImport(
                             .padding(vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text(scanIssue ?: "Choose a full weekly UniGent screenshot with weekdays and times visible.",
                                 style = MaterialTheme.typography.bodyMedium)
-                            TimetableInsetAction("Add class", DshIcons.Add, onClick = { addMissing() })
+                            TimetableAddClassAction(onClick = { addMissing() })
                         }
                         DshPrimaryButton("Choose screenshot", modifier = Modifier.fillMaxWidth(), onClick = choose)
                     } else {
@@ -350,7 +350,7 @@ internal fun rememberUniGentScreenshotImport(
                                             onClick = { onlyIssues = !filtered })
                                     }
                                     @Composable fun AddAction(modifier: Modifier = Modifier) {
-                                        TimetableInsetAction("Add class", DshIcons.Add, modifier,
+                                        TimetableAddClassAction(modifier,
                                             enabled = drafts.size < 128, onClick = { addMissing() })
                                     }
                                     if (issueCount == 0) AddAction()

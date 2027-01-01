@@ -316,7 +316,7 @@ fun ScheduleScreen(
                     // Manual management stays in the agenda, without breaking the
                     // original continuous time rail with an unrelated count toolbar.
                     item(key = "add_manual_class") {
-                        TimetableInsetAction("Add class", DshIcons.Add,
+                        TimetableAddClassAction(
                             modifier = Modifier.padding(start = agendaRailWidth() + 8.dp),
                             enabled = !ui.isSyncing, onClick = { openManualEditor() })
                     }
@@ -564,7 +564,7 @@ private fun ScheduleEmptyState(day: String, hasTimetable: Boolean, enabled: Bool
                 DshPrimaryButton("Import timetable", onClick = onImport, enabled = enabled,
                     modifier = Modifier.fillMaxWidth(), labelMaxLines = 2)
             }
-            TimetableInsetAction("Add class", DshIcons.Add, enabled = enabled, onClick = onAdd)
+            TimetableAddClassAction(enabled = enabled, onClick = onAdd)
         }
     }
 }
@@ -782,7 +782,25 @@ private fun scheduleInsetFill(): Color {
 @Composable
 private fun agendaRailWidth() = 48.dp * LocalDensity.current.fontScale.coerceIn(1f, 1.65f)
 
-/** Native timetable actions use the prototype's inset selector vocabulary. */
+/**
+ * Add class is a standalone destination, not a selected value inside an
+ * existing course. Match the resting glass tier/edge of neighboring cards.
+ */
+@Composable
+internal fun TimetableAddClassAction(
+    modifier: Modifier = Modifier, enabled: Boolean = true, onClick: () -> Unit
+) {
+    val scheme = MaterialTheme.colorScheme
+    val ink = if (enabled) scheme.onSurface else ClassRecorderTheme.dshColors.textDisabled
+    GlassSurface(modifier.fillMaxWidth(), tier = GlassTier.Card, shape = AppShape.radiusLg,
+        enabled = enabled, onClick = onClick) {
+        TimetableActionRow("Add class", DshIcons.Add, DshIcons.ChevronRight,
+            enabled = enabled, ink = ink, trailingTint = if (enabled) scheme.onSurfaceVariant else ink,
+            modifier = Modifier.fillMaxWidth())
+    }
+}
+
+/** Native timetable actions inside a card use the prototype's inset selector vocabulary. */
 @Composable
 internal fun TimetableInsetAction(label: String, icon: androidx.compose.ui.graphics.vector.ImageVector,
     modifier: Modifier = Modifier, enabled: Boolean = true, filterSelected: Boolean? = null,
@@ -795,9 +813,19 @@ internal fun TimetableInsetAction(label: String, icon: androidx.compose.ui.graph
         else -> scheme.onSurface
     }
     val rowFill = if (filterSelected == true) scheme.onSurface else scheduleInsetFill()
-    Row(modifier.fillMaxWidth().clip(AppShape.radiusMd).background(rowFill)
-        .then(if (filterSelected != null) Modifier.semantics { selected = filterSelected } else Modifier)
-        .clickable(enabled = enabled, role = Role.Button, onClick = onClick).heightIn(min = 52.dp)
+    TimetableActionRow(label, icon, trailingIcon, enabled, ink,
+        trailingTint = if (enabled && filterSelected != true) scheme.onSurfaceVariant else ink,
+        modifier = modifier.fillMaxWidth().clip(AppShape.radiusMd).background(rowFill)
+            .then(if (filterSelected != null) Modifier.semantics { selected = filterSelected } else Modifier)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick))
+}
+
+@Composable
+private fun TimetableActionRow(label: String, icon: androidx.compose.ui.graphics.vector.ImageVector,
+    trailingIcon: androidx.compose.ui.graphics.vector.ImageVector, enabled: Boolean,
+    ink: Color, trailingTint: Color, modifier: Modifier) {
+    val scheme = MaterialTheme.colorScheme
+    Row(modifier.heightIn(min = 52.dp)
         .padding(horizontal = 10.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         Box(Modifier.size(32.dp).clip(AppShape.radiusSm).background(scheme.primaryContainer),
@@ -806,7 +834,7 @@ internal fun TimetableInsetAction(label: String, icon: androidx.compose.ui.graph
         }
         Text(label, style = MaterialTheme.typography.bodyMedium.copy(fontSize = 15.sp, lineHeight = 20.sp),
             color = ink, modifier = Modifier.weight(1f))
-        Icon(trailingIcon, null, tint = if (enabled && filterSelected != true) scheme.onSurfaceVariant else ink, modifier = Modifier.size(20.dp))
+        Icon(trailingIcon, null, tint = trailingTint, modifier = Modifier.size(20.dp))
     }
 }
 
